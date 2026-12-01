@@ -1,5 +1,6 @@
 # coding: utf-8
 from urllib.parse import urlparse
+import os
 import warnings
 import json
 
@@ -170,7 +171,7 @@ def get_date_range_filter(from_date=None, until_date=None):
     return filter_range
 
 
-def get_dbconn(db_dsn):
+def get_dbconn(db_dsn, server_selection_timeout_ms=None):
     """Connects to the MongoDB server and returns a database handler."""
 
     def _create_indexes(db):
@@ -262,6 +263,13 @@ def get_dbconn(db_dsn):
     db = conn[db_url.path[1:]]
     _create_indexes(db)
     return db
+
+
+def get_databroker():
+    if getattr(get_databroker, '_cached_databroker', None) is None:
+        db_dsn = os.environ.get('MONGODB_HOST', '127.0.0.1:27017')
+        get_databroker._cached_databroker = DataBroker(get_dbconn(db_dsn))
+    return get_databroker._cached_databroker
 
 
 class IssueMeta:

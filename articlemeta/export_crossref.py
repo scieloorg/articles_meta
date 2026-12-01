@@ -14,7 +14,7 @@ from lxml import etree as ET
 from thriftpy2.rpc import make_client
 from xylose.scielodocument import Article, UnavailableMetadataException
 
-from articlemeta.controller import DataBroker, get_dbconn
+from articlemeta.controller import get_databroker
 
 DetectorFactory.seed = 0
 
@@ -1625,16 +1625,9 @@ class XMLCrossmarkUpdatesPipe(plumber.Pipe):
                 issns.append(value)
         return issns
 
-    @classmethod
-    def _databroker(cls):
-        if getattr(cls, '_cached_databroker', None) is None:
-            db_dsn = os.environ.get('MONGODB_HOST', '127.0.0.1:27017')
-            cls._cached_databroker = DataBroker(get_dbconn(db_dsn))
-        return cls._cached_databroker
-
     def _get_policy_doi(self, raw):
         issns = self._journal_issns(raw)
-        return self._databroker().get_crossmark_policy_doi(issns)
+        return get_databroker().get_crossmark_policy_doi(issns)
 
     def transform(self, data):
         raw, xml = data
