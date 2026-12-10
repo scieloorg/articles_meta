@@ -1,5 +1,6 @@
 # coding: utf-8
 from urllib.parse import urlparse
+import os
 import warnings
 import json
 
@@ -170,7 +171,7 @@ def get_date_range_filter(from_date=None, until_date=None):
     return filter_range
 
 
-def get_dbconn(db_dsn):
+def get_dbconn(db_dsn, server_selection_timeout_ms=None):
     """Connects to the MongoDB server and returns a database handler."""
 
     def _create_indexes(db):
@@ -230,6 +231,9 @@ def get_dbconn(db_dsn):
             'crossmark_policies': [
                 [[('issns', pymongo.ASCENDING)], {'background': True}],
             ],
+            'article_credits': [
+                [[('pid_v2', pymongo.ASCENDING)], {'unique': True, 'background': True}],
+            ],
             'articles': [
                 [[('document_type', pymongo.ASCENDING)], {'background': True}],
                 [[('collection', pymongo.ASCENDING)], {'background': True}],
@@ -262,6 +266,13 @@ def get_dbconn(db_dsn):
     db = conn[db_url.path[1:]]
     _create_indexes(db)
     return db
+
+
+def get_databroker():
+    if getattr(get_databroker, '_cached_databroker', None) is None:
+        db_dsn = os.environ.get('MONGODB_HOST', '127.0.0.1:27017')
+        get_databroker._cached_databroker = DataBroker(get_dbconn(db_dsn))
+    return get_databroker._cached_databroker
 
 
 class IssueMeta:
@@ -1219,6 +1230,37 @@ class CrossmarkPolicyMeta:
         return document['doi_url']
 
 
+class ArticleCreditMeta:
+    def __init__(self, db):
+        self.db = db
+
+    def get(self, pid_v2):
+        """Devolve os créditos do artigo ou None quando o pid ainda não foi gravado.
+
+        Lista vazia significa que o core já foi consultado e não há papéis.
+        """
+        if not pid_v2:
+            return None
+
+        document = self.db.find_one(
+            {'pid_v2': pid_v2}, {'_id': 0, 'credits': 1})
+        if document is None:
+            return None
+
+        return document.get('credits') or []
+
+    def save(self, pid_v2, credits):
+        self.db.update_one(
+            {'pid_v2': pid_v2},
+            {'$set': {
+                'pid_v2': pid_v2,
+                'credits': credits,
+                'updated_at': datetime.now(),
+            }},
+            upsert=True,
+        )
+
+
 class DataBroker(object):
     def __init__(self, db_client):
         self.db = db_client
@@ -1228,6 +1270,7 @@ class DataBroker(object):
                                        self.issuemeta)
         self.crossmarkpolicymeta = CrossmarkPolicyMeta(
             self.db['crossmark_policies'])
+        self.articlecreditmeta = ArticleCreditMeta(self.db['article_credits'])
         pubstatus = PublicationStatus()
         self.collectionmeta = CollectionMeta(pubstatus=pubstatus)
 

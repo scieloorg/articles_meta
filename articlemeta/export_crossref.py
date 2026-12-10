@@ -9,13 +9,16 @@ from datetime import datetime
 from itertools import product
 
 import plumber
+import requests
 import thriftpy2
 from langdetect import DetectorFactory, LangDetectException, detect
 from lxml import etree as ET
 from thriftpy2.rpc import make_client
 from xylose.scielodocument import Article, UnavailableMetadataException
 
-from articlemeta.controller import DataBroker, get_dbconn
+from articlemeta.controller import get_databroker
+
+logger = logging.getLogger(__name__)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,82 @@ ARTICLEMETA_THRIFT_PORT = int(
 ARTICLEMETA_THRIFT_TIMEOUT = int(
     os.environ.get('ARTICLEMETA_THRIFT_TIMEOUT', '3000')
 )
+CORE_API_BASE_URL = os.environ.get('CORE_API_BASE_URL', '').rstrip('/')
+
+
+def _same_contributor(author, person):
+    author_orcid = author.get('orcid')
+    person_orcid = person.get('orcid')
+    if author_orcid and person_orcid:
+        return author_orcid == person_orcid
+    return (
+        author.get('surname') == person.get('last_name')
+        and author.get('given_names') == person.get('given_names')
+    )
+
+
+def credit_types_for_author(author, credits):
+    types = []
+    for credit in credits or []:
+        person = credit.get('contrib_person') or {}
+        if not _same_contributor(author, person):
+            continue
+        role_type = credit.get('role')
+        if role_type and role_type not in types:
+            types.append(role_type)
+    return types
+
+
+def fetch_core_credits(pid_v2, base_url=None):
+    """Lista paginada de GET /api/v1/credit/?pid=<pid_v2>. None se não houver URL."""
+    base_url = CORE_API_BASE_URL if base_url is None else base_url
+    base_url = (base_url or '').rstrip('/')
+    if not base_url or not pid_v2:
+        return None
+
+    url = '%s/api/v1/credit/' % base_url
+    params = {'pid': pid_v2}
+    credits = []
+    seen = set()
+    while url and url not in seen:
+        seen.add(url)
+        response = requests.get(url, params=params, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+        if isinstance(payload, list):
+            credits.extend(payload)
+            break
+        credits.extend(payload.get('results') or [])
+        url = payload.get('next')
+        params = None
+    return credits
+
+
+def load_article_credits(pid_v2, store, base_url=None):
+    """Usa o Mongo do artigo. Só consulta o core quando o pid ainda não foi gravado."""
+    if not pid_v2 or store is None:
+        return []
+
+    cached = store.get(pid_v2)
+    if cached is not None:
+        return cached
+
+    try:
+        fetched = fetch_core_credits(pid_v2, base_url=base_url)
+    except Exception as exc:
+        logger.warning(
+            'Failed to fetch CRediT roles for pid_v2 %s: %s', pid_v2, exc)
+        return []
+
+    if fetched is None:
+        return []
+
+    try:
+        store.save(pid_v2, fetched)
+    except Exception as exc:
+        logger.warning(
+            'Failed to store CRediT roles for pid_v2 %s: %s', pid_v2, exc)
+    return fetched
 
 
 class SetupDoiBatchPipe(plumber.Pipe):
@@ -542,6 +621,17 @@ class XMLArticleContributorsPipe(plumber.Pipe):
 
         return institution
 
+    def _article_credits(self, raw):
+        pid_v2 = raw.publisher_id
+        try:
+            return load_article_credits(
+                pid_v2, get_databroker().articlecreditmeta)
+        except Exception as exc:
+            logger.warning(
+                'Failed to load CRediT roles for pid_v2 %s: %s',
+                pid_v2, exc)
+            return []
+
     @plumber.precondition(precond)
     def transform(self, data):
         """
@@ -564,6 +654,7 @@ class XMLArticleContributorsPipe(plumber.Pipe):
         raw, xml = data
 
         el = ET.Element('contributors')
+        credits = self._article_credits(raw)
 
         for ndx, authors in enumerate(raw.authors):
             author = ET.Element('person_name')
@@ -583,6 +674,13 @@ class XMLArticleContributorsPipe(plumber.Pipe):
                 lastname = ET.Element('surname')
                 lastname.text = authors['surname']
                 author.append(lastname)
+
+                # For para garantir que os credit vao ser inseridos para o author correto.
+                for role_type in credit_types_for_author(authors, credits):
+                    role = ET.Element('role')
+                    role.set('type', role_type)
+                    role.set('vocab', 'credit')
+                    author.append(role)
 
             author_index = [i.upper() for i in authors.get('xref', []) or []]
 
@@ -1648,16 +1746,9 @@ class XMLCrossmarkUpdatesPipe(plumber.Pipe):
                 issns.append(value)
         return issns
 
-    @classmethod
-    def _databroker(cls):
-        if getattr(cls, '_cached_databroker', None) is None:
-            db_dsn = os.environ.get('MONGODB_HOST', '127.0.0.1:27017')
-            cls._cached_databroker = DataBroker(get_dbconn(db_dsn))
-        return cls._cached_databroker
-
     def _get_policy_doi(self, raw):
         issns = self._journal_issns(raw)
-        return self._databroker().get_crossmark_policy_doi(issns)
+        return get_databroker().get_crossmark_policy_doi(issns)
 
     def transform(self, data):
         raw, xml = data

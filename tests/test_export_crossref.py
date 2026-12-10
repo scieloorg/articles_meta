@@ -6,9 +6,10 @@ import os
 import unittest
 from unittest.mock import Mock, PropertyMock, patch
 from lxml import etree as ET
+import mongomock
 import xmlschema
 
-from articlemeta import export, export_crossref
+from articlemeta import controller, export, export_crossref
 from articlemeta.export import CustomArticle as Article
 
 
@@ -3549,3 +3550,246 @@ class ExportCrossRef_XMLFundingData_Tests(unittest.TestCase):
 
         self.assertEqual(publisher_item.getnext().find("*").tag, "{http://www.crossref.org/fundref.xsd}assertion")
         self.assertIn("fr:program", ET.tostring(xml).decode("utf-8"))
+
+
+class ExportCrossRef_XMLArticleContributorsCredit_Tests(unittest.TestCase):
+
+    CONCEPTUALIZATION = 'conceptualization'
+    INVESTIGATION = 'investigation'
+    SOFTWARE = 'software'
+
+    @staticmethod
+    def _credit(role, given_names, last_name, orcid=None):
+        return {
+            'role': role,
+            'role_label': role,
+            'contrib_person': {
+                'given_names': given_names,
+                'last_name': last_name,
+                'orcid': orcid,
+            },
+        }
+
+    @staticmethod
+    def _json_response(payload):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = payload
+        return response
+
+    def setUp(self):
+        self.db = mongomock.MongoClient().db
+        self.broker = controller.DataBroker(self.db)
+        self.pid = 'S0034-89102010000400007'
+        self.other_pid = 'S0034-89102010000400008'
+        self.databroker = patch.object(
+            export_crossref, 'get_databroker', return_value=self.broker)
+        self.core_url = patch.object(
+            export_crossref, 'CORE_API_BASE_URL', 'http://core.test')
+        self.databroker.start()
+        self.core_url.start()
+
+    def tearDown(self):
+        self.databroker.stop()
+        self.core_url.stop()
+        if hasattr(export_crossref.get_databroker, '_cached_databroker'):
+            del export_crossref.get_databroker._cached_databroker
+
+    def _article(self, pid=None, authors=None, affiliations=None):
+        raw = Mock()
+        raw.authors = authors if authors is not None else [{
+            'given_names': 'Maria',
+            'surname': 'Silva',
+            'orcid': '0000-0002-1825-0097',
+        }]
+        raw.affiliations = affiliations
+        raw.publisher_id = pid or self.pid
+        raw.data = {'article': {'v880': [{'_': raw.publisher_id}]}}
+        return raw
+
+    def _transform(self, raw):
+        xml = ET.fromstring(
+            '<doi_batch><body><journal><journal_article/>'
+            '</journal></body></doi_batch>'
+        )
+        return export_crossref.XMLArticleContributorsPipe().transform(
+            [raw, xml])
+
+    def test_cached_credits_skip_the_core_endpoint(self):
+        self.broker.articlecreditmeta.save(self.pid, [
+            self._credit(
+                self.CONCEPTUALIZATION, 'Maria', 'Silva',
+                '0000-0002-1825-0097'),
+        ])
+
+        with patch('articlemeta.export_crossref.requests.get') as get:
+            _, xml = self._transform(self._article())
+
+        get.assert_not_called()
+        role = xml.find('.//role')
+        self.assertEqual('conceptualization', role.get('type'))
+        self.assertEqual('credit', role.get('vocab'))
+        self.assertEqual(
+            'author', xml.find('.//person_name').get('contributor_role'))
+
+    def test_missing_cache_fetches_pid_v2_and_stores_roles(self):
+        payload = {
+            'count': 1,
+            'next': None,
+            'results': [
+                self._credit(
+                    self.CONCEPTUALIZATION, 'Outro', 'Nome',
+                    '0000-0002-1825-0097'),
+            ],
+        }
+        with patch(
+                'articlemeta.export_crossref.requests.get',
+                return_value=self._json_response(payload)) as get:
+            _, xml = self._transform(self._article())
+
+        get.assert_called_once_with(
+            'http://core.test/api/v1/credit/',
+            params={'pid': self.pid},
+            timeout=10,
+        )
+        self.assertEqual(
+            ['conceptualization'],
+            [role.get('type') for role in xml.findall('.//role')],
+        )
+        self.assertEqual(
+            payload['results'],
+            self.broker.articlecreditmeta.get(self.pid),
+        )
+
+    def test_credits_from_another_article_are_not_reused(self):
+        self.broker.articlecreditmeta.save(self.pid, [
+            self._credit(
+                self.CONCEPTUALIZATION, 'Maria', 'Silva',
+                '0000-0002-1825-0097'),
+        ])
+        self.broker.articlecreditmeta.save(self.other_pid, [
+            self._credit(self.SOFTWARE, 'Ana', 'Lima', '0000-0001-0000-0000'),
+        ])
+
+        with patch('articlemeta.export_crossref.requests.get') as get:
+            _, xml = self._transform(self._article())
+
+        get.assert_not_called()
+        self.assertEqual(
+            ['conceptualization'],
+            [role.get('type') for role in xml.findall('.//role')],
+        )
+
+    def test_core_failure_keeps_xml_and_does_not_store(self):
+        with patch(
+                'articlemeta.export_crossref.requests.get',
+                side_effect=RuntimeError('core down')):
+            _, xml = self._transform(self._article())
+
+        self.assertEqual([], xml.findall('.//role'))
+        self.assertEqual(
+            'author', xml.find('.//person_name').get('contributor_role'))
+        self.assertIsNone(self.broker.articlecreditmeta.get(self.pid))
+
+    def test_paginated_core_response_is_stored_together(self):
+        page_1 = {
+            'count': 2,
+            'next': 'http://core.test/api/v1/credit/?pid=%s&page=2' % self.pid,
+            'results': [
+                self._credit(
+                    self.CONCEPTUALIZATION, 'Maria', 'Silva',
+                    '0000-0002-1825-0097'),
+            ],
+        }
+        page_2 = {
+            'count': 2,
+            'next': None,
+            'results': [
+                self._credit(
+                    self.INVESTIGATION, 'Maria', 'Silva',
+                    '0000-0002-1825-0097'),
+            ],
+        }
+
+        def side_effect(url, params=None, timeout=None):
+            if params:
+                return self._json_response(page_1)
+            return self._json_response(page_2)
+
+        with patch(
+                'articlemeta.export_crossref.requests.get',
+                side_effect=side_effect) as get:
+            _, xml = self._transform(self._article())
+
+        self.assertEqual(2, get.call_count)
+        self.assertEqual(
+            ['conceptualization', 'investigation'],
+            [role.get('type') for role in xml.findall('.//role')],
+        )
+        self.assertEqual(
+            page_1['results'] + page_2['results'],
+            self.broker.articlecreditmeta.get(self.pid),
+        )
+
+    def test_empty_core_response_is_stored_and_not_requested_again(self):
+        payload = {'count': 0, 'next': None, 'results': []}
+        with patch(
+                'articlemeta.export_crossref.requests.get',
+                return_value=self._json_response(payload)) as get:
+            self._transform(self._article())
+            self._transform(self._article())
+
+        get.assert_called_once()
+        self.assertEqual([], self.broker.articlecreditmeta.get(self.pid))
+
+    def test_name_match_when_orcid_is_absent(self):
+        self.broker.articlecreditmeta.save(self.pid, [
+            self._credit(self.INVESTIGATION, 'Maria', 'Silva'),
+        ])
+        raw = self._article(authors=[{
+            'given_names': 'Maria',
+            'surname': 'Silva',
+        }])
+
+        _, xml = self._transform(raw)
+
+        self.assertEqual('investigation', xml.find('.//role').get('type'))
+
+    def test_different_orcid_does_not_match_by_name(self):
+        self.broker.articlecreditmeta.save(self.pid, [
+            self._credit(
+                self.SOFTWARE, 'Maria', 'Silva', '0000-0001-0000-0000'),
+        ])
+
+        _, xml = self._transform(self._article())
+
+        self.assertEqual([], xml.findall('.//role'))
+
+    def test_role_is_placed_before_affiliations_and_orcid(self):
+        self.broker.articlecreditmeta.save(self.pid, [
+            self._credit(
+                self.CONCEPTUALIZATION, 'Maria', 'Silva',
+                '0000-0002-1825-0097'),
+        ])
+        raw = self._article(
+            authors=[{
+                'given_names': 'Maria',
+                'surname': 'Silva',
+                'orcid': '0000-0002-1825-0097',
+                'xref': ['A1'],
+                'role': 'ed',
+            }],
+            affiliations=[{
+                'index': 'A1',
+                'institution': 'Example University',
+            }],
+        )
+
+        _, xml = self._transform(raw)
+
+        person = xml.find('.//person_name')
+        self.assertEqual('editor', person.get('contributor_role'))
+        self.assertEqual(
+            ['given_name', 'surname', 'role', 'affiliations', 'ORCID'],
+            [child.tag for child in person],
+        )
