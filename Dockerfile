@@ -15,7 +15,9 @@ RUN pip install --no-cache-dir --no-deps . && pip check && pip uninstall -y pip
 
 FROM base
 LABEL maintainer="tecnologia@scielo.org"
-RUN python -m pip install --no-cache-dir --upgrade pip==26.3.1
+# Both pip and ensurepip's bundled wheel vendor pkg_resources from setuptools.
+RUN python -m pip uninstall -y pip \
+    && rm -rf /usr/local/lib/python3.12/ensurepip
 COPY --from=build /opt/venv /opt/venv
 COPY production.ini-TEMPLATE /app/config.ini
 WORKDIR /app
@@ -23,4 +25,6 @@ ENV PATH="/opt/venv/bin:$PATH" \
     ARTICLEMETA_SETTINGS_FILE=/app/config.ini \
     PYTHONUNBUFFERED=1
 USER nobody
-RUN python -c "from articlemeta.thrift.server import Dispatcher; import gunicorn"
+RUN python -c "from articlemeta.thrift.server import Dispatcher; import gunicorn" \
+    && test -z "$(find /usr/local/lib /opt/venv -name pip -o -name ensurepip \
+        -o -name setuptools -o -name pkg_resources -o -name 'pip-*.whl')"
