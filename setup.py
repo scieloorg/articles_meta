@@ -11,10 +11,15 @@ with open(os.path.join(here, 'CHANGES.txt')) as f:
 
 requires = [
     'pymongo>=4.9,<5',
-    'lxml>=3.4.2',
-    'requests>=2.11.1',
+    'lxml>=6.2.1',
+    'requests>=2.34.2',
+    'certifi>=2026.11.20',
+    'urllib3>=2.8.1,<3',
+    'idna>=3.22',
+    'dnspython>=2.9.2',
+    'WebOb>=1.8.11',
     'picles.plumber>=0.10',
-    'pyramid>=1.5.4',
+    'pyramid>=2.2a1,<3',
     'thriftpy2==0.5.0',
     'thriftpywrap==1.0.0',
     'xylose>=1.35.13',
@@ -44,7 +49,7 @@ setup(
         "Topic :: System",
         "Topic :: Utilities",
     ],
-    python_requires=">=3.9",
+    python_requires=">=3.11",
     dependency_links=[
         "git+https://github.com/scieloorg/thriftpy2-wrap@01.0.0#egg=thriftpywrap",
         "git+https://github.com/scieloorg/xylose.git@1.35.13#egg=xylose",

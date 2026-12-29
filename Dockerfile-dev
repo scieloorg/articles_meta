@@ -1,4 +1,4 @@
-FROM python:3.10-alpine
+FROM python:3.12-alpine
 
 MAINTAINER tecnologia@scielo.org
 
@@ -8,7 +8,7 @@ COPY requirements.txt .
 
 WORKDIR /app
 
-RUN apk update && apk add --no-cache \
+RUN apk upgrade --no-cache && apk add --no-cache \
   build-base \
   git
 
@@ -19,6 +19,6 @@ RUN pip install --upgrade pip \
 
 ENV ARTICLEMETA_SETTINGS_FILE=/app/config.ini
 
-RUN python setup.py develop
+RUN pip install --no-deps -e .
 
 CMD ["pserve", "/app/config.ini"]
