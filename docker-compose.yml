@@ -21,6 +21,9 @@ services:
         condition: service_healthy
     environment:
       ADMIN_TOKEN:
+      ARTICLEMETA_THRIFT_HOST: articlemeta-thriftserver
+      ARTICLEMETA_THRIFT_PORT: 11620
+      ARTICLEMETA_THRIFT_TIMEOUT: 3000
       LOGGING_LEVEL: DEBUG
       MONGODB_HOST: //mongo:27017/articlemeta
       SENTRY_DSN: 

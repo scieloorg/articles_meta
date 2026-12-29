@@ -1,14 +1,38 @@
 # coding: utf-8
-import unittest
+import io
 import json
 import os
-import io
 
+import unittest
+from unittest.mock import Mock, PropertyMock, patch
 from lxml import etree as ET
+import xmlschema
 
-from articlemeta import export_crossref
-from articlemeta import export
+from articlemeta import export, export_crossref
 from articlemeta.export import CustomArticle as Article
+
+
+SCHEMA_DIR = os.path.join(
+    os.path.dirname(__file__), 'xsd', 'scielo_crossref')
+CROSSREF_SCHEMA_PATH = os.path.join(SCHEMA_DIR, 'crossref5.5.0.xsd')
+CROSSREF_SCHEMA_LOCATIONS = [
+    (
+        'http://www.ncbi.nlm.nih.gov/JATS1',
+        'https://data.crossref.org/schemas/'
+        'JATS-journalpublishing1-3d2-mathml3.xsd'
+    ),
+]
+_CROSSREF_SCHEMA = None
+
+
+def get_crossref_schema():
+    global _CROSSREF_SCHEMA
+    if _CROSSREF_SCHEMA is None:
+        _CROSSREF_SCHEMA = xmlschema.XMLSchema11(
+            CROSSREF_SCHEMA_PATH,
+            locations=CROSSREF_SCHEMA_LOCATIONS,
+        )
+    return _CROSSREF_SCHEMA
 
 
 def _get_article(data=None):
@@ -26,6 +50,7 @@ def _get_article(data=None):
             }
         },
         "collection": "scl",
+        "code": "S0034-89102010000400007",
         "doi": "10.1590/S0034-89102010000400007",
         "body": {
             "pt": "Body PT",
@@ -249,6 +274,19 @@ class ExportCrossRef_one_DOI_only_Tests(unittest.TestCase):
         raw, xml = xmlcrossref.transform(data)
 
         self.assertEqual('doi_batch', xml.tag)
+        self.assertEqual('5.5.0', xml.get('version'))
+        self.assertEqual(
+            'http://www.crossref.org/schema/5.5.0',
+            xml.get('xmlns')
+        )
+        self.assertEqual(
+            'http://www.crossref.org/schema/5.5.0 '
+            'https://data.crossref.org/schemas/crossref5.5.0.xsd',
+            xml.get(
+                '{http://www.w3.org/2001/XMLSchema-instance}'
+                'schemaLocation'
+            )
+        )
 
     def test_doi_batch_id_element(self):
 
@@ -301,6 +339,21 @@ class ExportCrossRef_one_DOI_only_Tests(unittest.TestCase):
         raw, xml = xmlcrossref.transform(data)
 
         self.assertEqual('timestamp', xml.find('head/timestamp').tag)
+
+    def test_time_stamp_17_digits(self):
+
+        xmlcrossref = ET.Element('doi_batch')
+
+        xmlcrossref.append(ET.Element('head'))
+
+        data = [self._article_meta, xmlcrossref]
+
+        xmlcrossref = export_crossref.XMLTimeStampPipe()
+        raw, xml = xmlcrossref.transform(data)
+
+        timestamp = xml.find('head/timestamp').text
+        self.assertEqual(17, len(timestamp))
+        self.assertTrue(timestamp.isdigit())
 
     def test_head_element(self):
 
@@ -497,7 +550,27 @@ class ExportCrossRef_one_DOI_only_Tests(unittest.TestCase):
         xmlcrossref = export_crossref.XMLJournalArticlePipe()
         raw, xml = xmlcrossref.transform(data)
 
-        self.assertEqual(b'<doi_batch><body><journal><journal_article language="pt" publication_type="full_text" reference_distribution_opts="any"/></journal></body></doi_batch>', ET.tostring(xml))
+        self.assertEqual(b'<doi_batch><body><journal><journal_article language="pt" publication_type="full_text"/></journal></body></doi_batch>', ET.tostring(xml))
+
+    def test_journal_article_element_without_doi_and_lang(self):
+        xmlcrossref = ET.Element('doi_batch')
+
+        body = ET.Element('body')
+        body.append(ET.Element('journal'))
+
+        xmlcrossref.append(body)
+
+        data = [self._article_meta, xmlcrossref]
+
+        pipe = export_crossref.XMLJournalArticlePipe()
+        with patch.object(
+                Article, 'doi_and_lang', new_callable=PropertyMock, return_value=[]):
+            raw, xml = pipe.transform(data)
+
+        journal_articles = xml.findall('.//journal_article')
+        self.assertEqual(1, len(journal_articles))
+        self.assertEqual('pt', journal_articles[0].get('language'))
+        self.assertEqual('full_text', journal_articles[0].get('publication_type'))
 
     def test_article_titles_element(self):
 
@@ -564,6 +637,120 @@ class ExportCrossRef_one_DOI_only_Tests(unittest.TestCase):
         self.assertEqual(expected_titles, titles)
         self.assertEqual(expected_alt_titles, alt_titles)
 
+    def test_article_title_falls_back_when_missing_in_journal_language(self):
+        title = (
+            'Methodological parameters for the identification and '
+            'taxonomic classification of isolated theropodomorph teeth'
+        )
+        raw = Mock()
+        raw.original_language.return_value = 'en'
+        raw.original_title.return_value = None
+        raw.translated_titles.return_value = {'pt': title}
+
+        xml = ET.fromstring(
+            '<doi_batch><body><journal>'
+            '<journal_article language="en" publication_type="full_text">'
+            '<titles/>'
+            '</journal_article>'
+            '</journal></body></doi_batch>'
+        )
+        _, xml = export_crossref.XMLArticleTitlePipe().transform([raw, xml])
+
+        self.assertEqual(title, xml.findtext('.//title'))
+        self.assertEqual('en', xml.find('.//journal_article').get('language'))
+        self.assertIsNone(xml.find('.//original_language_title'))
+
+    def test_article_title_uses_langdetect_when_v12_language_mismatches_v40(self):
+        title = 'Transtornos intestinais'
+        raw = Mock()
+        raw.original_language.return_value = 'pt'
+        raw.original_title.return_value = None
+        raw.translated_titles.return_value = {'en': title}
+
+        xml = ET.fromstring(
+            '<doi_batch><body><journal>'
+            '<journal_article language="pt" publication_type="full_text">'
+            '<titles/>'
+            '</journal_article>'
+            '</journal></body></doi_batch>'
+        )
+        _, xml = export_crossref.XMLArticleTitlePipe().transform([raw, xml])
+
+        self.assertEqual(title, xml.findtext('.//title'))
+        self.assertEqual('pt', xml.find('.//journal_article').get('language'))
+        self.assertIsNone(xml.find('.//original_language_title'))
+        self.assertEqual('pt', export_crossref._detect_title_language(title))
+
+    def test_article_title_keeps_journal_language_when_detected_differs_from_v40(self):
+        title = (
+            'Methodological parameters for the identification and '
+            'taxonomic classification of isolated theropodomorph teeth'
+        )
+        raw = Mock()
+        raw.publisher_id = 'S0000-00002000000000001'
+        raw.original_language.return_value = 'pt'
+        raw.original_title.return_value = None
+        raw.translated_titles.return_value = {'en': title}
+
+        xml = ET.fromstring(
+            '<doi_batch><body><journal>'
+            '<journal_article language="pt" publication_type="full_text">'
+            '<titles/>'
+            '</journal_article>'
+            '</journal></body></doi_batch>'
+        )
+        with self.assertLogs(export_crossref.logger, 'WARNING') as logs:
+            _, xml = export_crossref.XMLArticleTitlePipe().transform(
+                [raw, xml])
+
+        self.assertEqual(title, xml.findtext('.//title'))
+        self.assertEqual('pt', xml.find('.//journal_article').get('language'))
+        self.assertIsNone(xml.find('.//original_language_title'))
+        self.assertIn('S0000-00002000000000001', logs.output[0])
+
+    def test_article_title_falls_back_to_first_v12_title_when_several(self):
+        raw = Mock()
+        raw.publisher_id = 'S0000-00002000000000001'
+        raw.original_language.return_value = 'pt'
+        raw.original_title.return_value = None
+        raw.translated_titles.return_value = {
+            'es': 'La psicología en la atención a las personas con discapacidad',
+            'en': 'Psychological attention to persons with disability',
+        }
+
+        xml = ET.fromstring(
+            '<doi_batch><body><journal>'
+            '<journal_article language="pt" publication_type="full_text">'
+            '<titles/>'
+            '</journal_article>'
+            '</journal></body></doi_batch>'
+        )
+        with self.assertLogs(export_crossref.logger, 'WARNING'):
+            _, xml = export_crossref.XMLArticleTitlePipe().transform(
+                [raw, xml])
+
+        self.assertEqual(
+            ['La psicología en la atención a las personas con discapacidad'],
+            [node.text for node in xml.findall('.//title')])
+
+    def test_article_title_placeholder_when_no_titles_exist(self):
+        raw = Mock()
+        raw.original_language.return_value = 'en'
+        raw.original_title.return_value = None
+        raw.translated_titles.return_value = {}
+
+        xml = ET.fromstring(
+            '<doi_batch><body><journal>'
+            '<journal_article language="en" publication_type="full_text">'
+            '<titles/>'
+            '</journal_article>'
+            '</journal></body></doi_batch>'
+        )
+        _, xml = export_crossref.XMLArticleTitlePipe().transform([raw, xml])
+
+        self.assertEqual('[NO TITLE AVAILABLE]', xml.findtext('.//title'))
+        self.assertIsNone(xml.find('.//original_language_title'))
+
     def test_article_contributors_element(self):
 
         raw_json = self._raw_json.copy()
@@ -594,7 +781,89 @@ class ExportCrossRef_one_DOI_only_Tests(unittest.TestCase):
         xmlcrossref = export_crossref.XMLArticleContributorsPipe()
         raw, xml = xmlcrossref.transform(data)
 
-        self.assertEqual(b'<doi_batch><body><journal><journal_article publication_type="full_text"><contributors><person_name contributor_role="editor" sequence="first"><given_name>Mariangela Leal</given_name><surname>Cherchiglia</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL</affiliation></person_name><person_name contributor_role="author" sequence="additional"><given_name>Elaine Leandro</given_name><surname>Machado</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL</affiliation></person_name><person_name contributor_role="translator" sequence="additional"><given_name>Daniele Ara&#250;jo Campo</given_name><surname>Szuster</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL</affiliation></person_name><person_name contributor_role="author" sequence="additional"><given_name>Eli Iola Gurgel</given_name><surname>Andrade</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL</affiliation></person_name><person_name contributor_role="author" sequence="additional"><given_name>Francisco de Assis</given_name><surname>Ac&#250;rcio</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL</affiliation></person_name><person_name contributor_role="author" sequence="additional"><given_name>Waleska Teixeira</given_name><surname>Caiaffa</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL</affiliation></person_name><person_name contributor_role="author" sequence="additional"><given_name>Ricardo</given_name><surname>Sesso</surname><affiliation>Universidade Federal de S&#227;o Paulo,  BRAZIL</affiliation></person_name><person_name contributor_role="author" sequence="additional"><given_name>Augusto A</given_name><surname>Guerra Junior</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL; Universidade Federal de S&#227;o Paulo,  BRAZIL</affiliation></person_name><person_name contributor_role="author" sequence="additional"><given_name>Odilon Vanni de</given_name><surname>Queiroz</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL</affiliation></person_name><person_name contributor_role="author" sequence="additional"><given_name>Isabel Cristina</given_name><surname>Gomes</surname><affiliation>Universidade Federal de Minas Gerais,  BRAZIL</affiliation></person_name></contributors></journal_article></journal></body></doi_batch>', ET.tostring(xml))
+        persons = xml.findall('.//contributors/person_name')
+        self.assertEqual(10, len(persons))
+        self.assertEqual(
+            ['editor', 'author', 'translator'] + ['author'] * 7,
+            [person.get('contributor_role') for person in persons]
+        )
+        self.assertEqual([], xml.findall('.//affiliation'))
+
+        first_institution = persons[0].find(
+            './affiliations/institution')
+        self.assertEqual(
+            'Universidade Federal de Minas Gerais',
+            first_institution.findtext('institution_name')
+        )
+        self.assertEqual(
+            'Belo Horizonte, MG, BRAZIL',
+            first_institution.findtext('institution_place')
+        )
+
+        multiple_institutions = persons[7].findall(
+            './affiliations/institution')
+        self.assertEqual(2, len(multiple_institutions))
+        self.assertEqual(
+            [
+                'Universidade Federal de Minas Gerais',
+                'Universidade Federal de São Paulo',
+            ],
+            [
+                institution.findtext('institution_name')
+                for institution in multiple_institutions
+            ]
+        )
+
+    def test_article_affiliations_skip_invalid_entries_and_precede_orcid(self):
+        raw = Mock()
+        raw.authors = [
+            {
+                'given_names': 'Jane',
+                'surname': 'Doe',
+                'xref': ['A1', 'A2', 'A3'],
+                'orcid': '0000-0002-1825-0097',
+            }
+        ]
+        raw.affiliations = [
+            {
+                'index': 'A1',
+                'institution': 'Example University',
+                'city': 'Example City',
+                'state': 'EX',
+                'country': 'Example Country',
+            },
+            {
+                'index': 'A2',
+                'institution': '   ',
+                'city': 'Ignored City',
+            },
+            {
+                'index': 'A3',
+                'institution': 'Name Only Institute',
+                'city': ' ',
+                'country': '',
+            },
+        ]
+
+        xml = ET.fromstring(
+            '<doi_batch><body><journal><journal_article/>'
+            '</journal></body></doi_batch>'
+        )
+        pipe = export_crossref.XMLArticleContributorsPipe()
+        _, xml = pipe.transform([raw, xml])
+
+        person = xml.find('.//person_name')
+        self.assertEqual(
+            ['given_name', 'surname', 'affiliations', 'ORCID'],
+            [child.tag for child in person]
+        )
+        institutions = person.findall('./affiliations/institution')
+        self.assertEqual(2, len(institutions))
+        self.assertEqual(
+            'Example City, EX, Example Country',
+            institutions[0].findtext('institution_place')
+        )
+        self.assertIsNone(institutions[1].find('institution_place'))
 
     def test_article_publication_date_element(self):
 
@@ -662,6 +931,102 @@ class ExportCrossRef_one_DOI_only_Tests(unittest.TestCase):
 
         self.assertEqual(b'<doi_batch><body><journal><journal_article publication_type="full_text"><publisher_item><identifier id_type="pii">S0034-89102010000400007</identifier></publisher_item></journal_article></journal></body></doi_batch>', ET.tostring(xml))
 
+    def test_doi_element_uses_pid_fallback_without_doi_and_lang(self):
+        xmlcrossref = ET.Element('doi_batch')
+
+        doi_data = ET.Element('doi_data')
+        journal_article = ET.Element('journal_article')
+        journal_article.set('publication_type', 'full_text')
+        journal_article.append(doi_data)
+
+        journal = ET.Element('journal')
+        journal.append(journal_article)
+
+        body = ET.Element('body')
+        body.append(journal)
+
+        xmlcrossref.append(body)
+
+        data = [self._article_meta, xmlcrossref]
+        self._article_meta.data['code'] = 'S0103-50531998000400002'
+
+        pipe = export_crossref.XMLDOIPipe()
+        with patch.object(
+                Article, 'doi_and_lang', new_callable=PropertyMock, return_value=[]):
+            raw, xml = pipe.transform(data)
+
+        doi_node = xml.find('.//journal_article/doi_data/doi')
+        self.assertIsNotNone(doi_node)
+        self.assertEqual(
+            '10.1590/S0103-50531998000400002', doi_node.text)
+
+    def test_doi_element_with_single_doi_and_lang(self):
+        xmlcrossref = ET.Element('doi_batch')
+
+        doi_data = ET.Element('doi_data')
+        journal_article = ET.Element('journal_article')
+        journal_article.set('language', 'en')
+        journal_article.set('publication_type', 'full_text')
+        journal_article.append(doi_data)
+
+        journal = ET.Element('journal')
+        journal.append(journal_article)
+
+        body = ET.Element('body')
+        body.append(journal)
+
+        xmlcrossref.append(body)
+
+        data = [self._article_meta, xmlcrossref]
+
+        pipe = export_crossref.XMLDOIPipe()
+        with patch.object(
+                Article,
+                'doi_and_lang',
+                new_callable=PropertyMock,
+                return_value=[('en', '10.1590/S0103-50531998000400002')]):
+            raw, xml = pipe.transform(data)
+
+        doi_nodes = xml.findall('.//journal_article/doi_data/doi')
+        self.assertEqual(1, len(doi_nodes))
+        self.assertEqual(
+            '10.1590/S0103-50531998000400002', doi_nodes[0].text)
+
+    def test_resource_element_uses_pid_fallback_without_doi_and_lang(self):
+        xmlcrossref = ET.Element('doi_batch')
+
+        doi_data = ET.Element('doi_data')
+        journal_article = ET.Element('journal_article')
+        journal_article.set('language', 'pt')
+        journal_article.set('publication_type', 'full_text')
+        journal_article.append(doi_data)
+
+        journal = ET.Element('journal')
+        journal.append(journal_article)
+
+        body = ET.Element('body')
+        body.append(journal)
+
+        xmlcrossref.append(body)
+
+        data = [self._article_meta, xmlcrossref]
+        self._article_meta.data['code'] = 'S0103-50531998000600002'
+
+        pipe = export_crossref.XMLResourcePipe()
+        with patch.object(
+                Article, 'doi_and_lang', new_callable=PropertyMock, return_value=[]), \
+             patch.object(
+                Article, 'scielo_domain', new_callable=PropertyMock,
+                return_value='www.scielo.br'):
+            raw, xml = pipe.transform(data)
+
+        resource = xml.find('.//journal_article/doi_data/resource')
+        self.assertIsNotNone(resource)
+        self.assertEqual(
+            'http://www.scielo.br/scielo.php?script=sci_arttext'
+            '&pid=S0103-50531998000600002&tlng=pt',
+            resource.text)
+
     def test_xmlclose_pipe(self):
 
         pxml = ET.Element('doi_batch')
@@ -677,17 +1042,74 @@ class ExportCrossRef_one_DOI_only_Tests(unittest.TestCase):
     def test_validating_against_schema(self):
 
         xml = export.Export(self._raw_json).pipeline_crossref()
+        schema = get_crossref_schema()
 
-        xmlio = ET.parse(io.BytesIO(xml))
+        self.assertTrue(schema.is_valid(xml))
+        self.assertEqual(None, schema.validate(xml))
 
-        fp = open(os.path.dirname(__file__)+'/xsd/scielo_crossref/crossref4.4.0.xsd')
-        schema_root = ET.parse(fp)
-        schema = ET.XMLSchema(schema_root)
-        fp.close()
+    def test_related_articles_validating_against_schema(self):
+        related_documents = [
+            {
+                'id': '10.1590/S2237-96222025v34e20240180.a',
+                'related_article_type': 'reviewed-article',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/S2237-96222025v34e20240180.b',
+                'related_article_type': 'commentary-article',
+                'ext_link_type': 'doi',
+            },
+        ]
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            xml = export.Export(self._raw_json).pipeline_crossref()
 
-        schema.assertValid(xmlio)
-        self.assertTrue(schema.validate(xmlio))
-        self.assertEqual(None, schema.assertValid(xmlio))
+        schema = get_crossref_schema()
+        schema.validate(xml)
+        xmlroot = ET.fromstring(xml)
+        relations = xmlroot.findall(
+            './/{http://www.crossref.org/relations.xsd}'
+            'inter_work_relation'
+        )
+        self.assertEqual(2, len(relations))
+        self.assertEqual(
+            ['isReviewOf', 'isCommentOn'],
+            [
+                relation.attrib.get('relationship-type')
+                for relation in relations
+            ]
+        )
+
+    def test_crossmark_updates_validating_against_schema(self):
+        self._raw_json['article']['v241'] = [{
+            'i': '10.1590/S2237-96222025v34e20240180',
+            't': 'corrected-article',
+            'n': 'doi',
+        }]
+        self._raw_json['article']['v223'] = [{'_': '20260922'}]
+        related_article = Mock(publication_date='2026-09-22')
+        with patch.object(
+                export_crossref.XMLCrossmarkUpdatesPipe,
+                '_get_policy_doi',
+                return_value='10.1590/crossmark-policy'):
+            with patch.object(
+                    export_crossref.XMLCrossmarkUpdatesPipe,
+                    '_get_related_article',
+                    return_value=related_article):
+                xml = export.Export(self._raw_json).pipeline_crossref()
+
+        schema = get_crossref_schema()
+        schema.validate(xml)
+        xmlroot = ET.fromstring(xml)
+        update = xmlroot.find(
+            './/{http://www.crossref.org/schema/5.5.0}update')
+        self.assertEqual('correction', update.get('type'))
+        self.assertEqual('2026-09-22', update.get('date'))
+        self.assertEqual(
+            '10.1590/S2237-96222025v34e20240180', update.text)
 
     def test_journal_article_should_contain_item_number_with_elocation_id(self):
         xmlcrossref = ET.Element("doi_batch")
@@ -863,6 +1285,7 @@ class ExportCrossRef_MultiLingueDoc_with_MultipleDOI_Tests(unittest.TestCase):
                 }
             },
             "collection": "scl",
+            "code": "S0034-89102010000400007",
             "doi": "10.1590/S0034-89102010000400007",
             "body": {
                 "pt": "Body PT",
@@ -1285,25 +1708,25 @@ class ExportCrossRef_MultiLingueDoc_with_MultipleDOI_Tests(unittest.TestCase):
              "Epidemiological profile of patients on"
              " renal replacement therapy in Brazil, 2000-2004",
              0,
-             "isTranslationOf",
+             "hasTranslation",
              ),
             ('10.1590/ID.es',
              "Perfil epidemiológico de los pacientes en terapia"
              " renal substitutiva en Brasil, 2000-2004",
              1,
-             "isTranslationOf",
+             "hasTranslation",
              ),
             ('10.1590/S0034-89102010000400007',
              "Perfil epidemiológico dos pacientes em terapia"
              " renal substitutiva no Brasil, 2000-2004",
              2,
-             "hasTranslation",
+             "isTranslationOf",
              ),
             ('10.1590/S0034-89102010000400007',
              "Perfil epidemiológico dos pacientes em terapia"
              " renal substitutiva no Brasil, 2000-2004",
              3,
-             "hasTranslation",
+             "isTranslationOf",
              ),
         ]
         self.assertEqual(
@@ -1327,6 +1750,597 @@ class ExportCrossRef_MultiLingueDoc_with_MultipleDOI_Tests(unittest.TestCase):
                     content[3],
                     intra_work_relation.attrib.get('relationship-type'))
 
+
+    def test_related_item_for_supported_related_articles(self):
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+            ['pt', 'en', 'es'])
+        related_documents = [
+            {
+                'id': '10.1590/commentary',
+                'related_article_type': 'commentary-article',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/reply',
+                'related_article_type': 'reply',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/reviewed',
+                'related_article_type': 'reviewed-article',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/peer-reviewed',
+                'related_article_type': 'peer-reviewed-material',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/reviewer-report',
+                'related_article_type': 'reviewer-report',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/preprint',
+                'related_article_type': 'preprint',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/corrected',
+                'related_article_type': 'corrected-article',
+                'ext_link_type': 'doi',
+            },
+        ]
+
+        data = [self._article, xmlcrossref]
+        xmlcrossref = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = xmlcrossref.transform(data)
+
+        journal_articles = xml.findall('.//journal_article')
+        original_program = journal_articles[0].find('program')
+        related_items = original_program.findall('./related_item')
+
+        self.assertEqual(3, len(xml.findall('.//program')))
+        self.assertEqual(
+            8, len(related_items))
+
+        expected_content = [
+            (
+                '10.1590/commentary',
+                'inter_work_relation',
+                'isCommentOn',
+            ),
+            (
+                '10.1590/reply',
+                'inter_work_relation',
+                'isReplyTo',
+            ),
+            (
+                '10.1590/reviewed',
+                'inter_work_relation',
+                'isReviewOf',
+            ),
+            (
+                '10.1590/peer-reviewed',
+                'inter_work_relation',
+                'isReviewOf',
+            ),
+            (
+                '10.1590/reviewer-report',
+                'inter_work_relation',
+                'hasReview',
+            ),
+            (
+                '10.1590/preprint',
+                'intra_work_relation',
+                'hasPreprint',
+            ),
+        ]
+        for related_item, content in zip(related_items[2:], expected_content):
+            with self.subTest(identifier=content[0]):
+                self.assertIsNone(related_item.find('description'))
+                relation = related_item.find(content[1])
+                self.assertEqual(content[0], relation.text)
+                self.assertEqual(
+                    'doi', relation.attrib.get('identifier-type'))
+                self.assertEqual(
+                    content[2],
+                    relation.attrib.get('relationship-type'))
+
+    def test_related_item_for_peer_reviewed_material_is_review_of(self):
+        # peer-reviewed-material aponta para o material revisado → isReviewOf
+        related_documents = [
+            {
+                'id': '10.1590/reviewed-material',
+                'related_article_type': 'peer-reviewed-material',
+                'ext_link_type': 'doi',
+            },
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(['pt'])
+        article = _get_article({
+            'v337': [{
+                'l': 'pt',
+                'd': '10.1590/S0034-89102010000400007',
+            }],
+        })
+
+        data = [article, xmlcrossref]
+        pipe = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = pipe.transform(data)
+
+        relation = xml.find('.//program/related_item/inter_work_relation')
+        self.assertIsNotNone(relation)
+        self.assertEqual('10.1590/reviewed-material', relation.text)
+        self.assertEqual('doi', relation.attrib.get('identifier-type'))
+        self.assertEqual('isReviewOf', relation.attrib.get('relationship-type'))
+        self.assertEqual(1, len(xml.findall('.//program/related_item')))
+
+    def test_related_item_for_reviewer_report_has_review(self):
+        # reviewer-report é o outro lado da relação de peer review → hasReview
+        related_documents = [
+            {
+                'id': '10.1590/reviewer-report',
+                'related_article_type': 'reviewer-report',
+                'ext_link_type': 'doi',
+            },
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(['pt'])
+        article = _get_article({
+            'v337': [{
+                'l': 'pt',
+                'd': '10.1590/S0034-89102010000400007',
+            }],
+        })
+
+        data = [article, xmlcrossref]
+        pipe = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = pipe.transform(data)
+
+        relation = xml.find('.//program/related_item/inter_work_relation')
+        self.assertIsNotNone(relation)
+        self.assertEqual('10.1590/reviewer-report', relation.text)
+        self.assertEqual('doi', relation.attrib.get('identifier-type'))
+        self.assertEqual('hasReview', relation.attrib.get('relationship-type'))
+        self.assertEqual(1, len(xml.findall('.//program/related_item')))
+
+    def test_related_item_disambiguates_repeated_related_article_types(self):
+        # "letter" e "commentary" se repetem na especificação SciELO e são
+        # desambiguados pelo document_type do documento corrente. Somente
+        # combinações conhecidas são emitidas.
+        cases = [
+            # (código v71 do corrente, related_article_type, relationship-type)
+            ('co', 'commentary', 'isCommentOn'),
+            ('ct', 'commentary', 'hasComment'),
+            ('co', 'letter', 'isCommentOn'),
+        ]
+        for type_code, related_article_type, expected in cases:
+            with self.subTest(
+                    type_code=type_code,
+                    related_article_type=related_article_type):
+                article = _get_article({'v71': [{'_': type_code}]})
+                related_documents = [
+                    {
+                        'id': '10.1590/target',
+                        'related_article_type': related_article_type,
+                        'ext_link_type': 'doi',
+                    },
+                ]
+                xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+                    ['pt'])
+
+                data = [article, xmlcrossref]
+                pipe = export_crossref.XMLProgramRelatedItemPipe()
+                with patch.object(
+                        Article,
+                        'related_documents',
+                        new_callable=PropertyMock,
+                        return_value=related_documents):
+                    raw, xml = pipe.transform(data)
+
+                relation = xml.find(
+                    './/program/related_item/inter_work_relation')
+                self.assertIsNotNone(relation)
+                self.assertEqual('10.1590/target', relation.text)
+                self.assertEqual(
+                    expected, relation.attrib.get('relationship-type'))
+
+    def test_related_item_when_main_document_is_reply(self):
+        # Documento principal do tipo reply + related commentary/letter →
+        # isReplyTo. xylose não mapeia v71 para "reply", então document_type
+        # é mockado.
+        cases = ['commentary', 'letter']
+        for related_article_type in cases:
+            with self.subTest(related_article_type=related_article_type):
+                article = _get_article({
+                    'v337': [{
+                        'l': 'pt',
+                        'd': '10.1590/S0034-89102010000400007',
+                    }],
+                })
+                related_documents = [
+                    {
+                        'id': '10.1590/target',
+                        'related_article_type': related_article_type,
+                        'ext_link_type': 'doi',
+                    },
+                ]
+                xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+                    ['pt'])
+
+                data = [article, xmlcrossref]
+                pipe = export_crossref.XMLProgramRelatedItemPipe()
+                with patch.object(
+                        Article,
+                        'document_type',
+                        new_callable=PropertyMock,
+                        return_value='reply'), \
+                        patch.object(
+                            Article,
+                            'related_documents',
+                            new_callable=PropertyMock,
+                            return_value=related_documents):
+                    raw, xml = pipe.transform(data)
+
+                relation = xml.find(
+                    './/program/related_item/inter_work_relation')
+                self.assertIsNotNone(relation)
+                self.assertEqual('10.1590/target', relation.text)
+                self.assertEqual(
+                    'isReplyTo', relation.attrib.get('relationship-type'))
+
+    def test_related_item_undefined_document_with_related_letter_is_reply_to(self):
+        # v71=reply (ou ausente) vira document_type=undefined no xylose.
+        article = _get_article({
+            'v71': [{'_': 'reply'}],
+            'v337': [{
+                'l': 'pt',
+                'd': '10.1590/S0034-89102010000400007',
+            }],
+        })
+        related_documents = [
+            {
+                'id': '10.1016/j.bjane.2015.04.004',
+                'related_article_type': 'letter',
+                'ext_link_type': 'doi',
+            },
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(['pt'])
+
+        data = [article, xmlcrossref]
+        pipe = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = pipe.transform(data)
+
+        self.assertEqual('undefined', raw.document_type)
+        relation = xml.find('.//program/related_item/inter_work_relation')
+        self.assertIsNotNone(relation)
+        self.assertEqual('10.1016/j.bjane.2015.04.004', relation.text)
+        self.assertEqual('doi', relation.attrib.get('identifier-type'))
+        self.assertEqual('isReplyTo', relation.attrib.get('relationship-type'))
+
+    def test_related_item_letter_commenting_on_article_is_comment_on(self):
+        article = _get_article({
+            'v71': [{'_': 'le'}],
+            'v337': [{
+                'l': 'pt',
+                'd': '10.1055/s-0044-1800943',
+            }],
+        })
+        related_documents = [
+            {
+                'id': '10.1055/s-0043-1770976',
+                'related_article_type': 'article',
+                'ext_link_type': 'doi',
+            },
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(['pt'])
+
+        data = [article, xmlcrossref]
+        pipe = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = pipe.transform(data)
+
+        relation = xml.find('.//program/related_item/inter_work_relation')
+        self.assertIsNotNone(relation)
+        self.assertEqual('10.1055/s-0043-1770976', relation.text)
+        self.assertEqual('doi', relation.attrib.get('identifier-type'))
+        self.assertEqual('isCommentOn', relation.attrib.get('relationship-type'))
+
+    def test_related_item_book_review_of_book_is_review_of(self):
+        article = _get_article({
+            'v71': [{'_': 'rc'}],
+            'v337': [{
+                'l': 'pt',
+                'd': '10.1590/S0034-89102010000400007',
+            }],
+        })
+        related_documents = [
+            {
+                'id': '978-85-54821-00-0',
+                'related_article_type': 'book',
+                'ext_link_type': 'isbn',
+            },
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(['pt'])
+
+        data = [article, xmlcrossref]
+        pipe = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = pipe.transform(data)
+
+        relation = xml.find('.//program/related_item/inter_work_relation')
+        self.assertIsNotNone(relation)
+        self.assertEqual('978-85-54821-00-0', relation.text)
+        self.assertEqual('isbn', relation.attrib.get('identifier-type'))
+        self.assertEqual('isReviewOf', relation.attrib.get('relationship-type'))
+
+    def test_related_item_book_review_without_book_identifier_is_ignored(self):
+        article = _get_article({
+            'v71': [{'_': 'rc'}],
+            'v337': [{
+                'l': 'pt',
+                'd': '10.1590/S0034-89102010000400007',
+            }],
+        })
+        related_documents = [
+            {
+                'id': '',
+                'related_article_type': 'book',
+                'ext_link_type': 'doi',
+            },
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(['pt'])
+
+        data = [article, xmlcrossref]
+        pipe = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = pipe.transform(data)
+
+        self.assertIsNone(xml.find('.//program/related_item/inter_work_relation'))
+        self.assertIsNone(xml.find('.//program'))
+
+    def test_related_item_ignores_unknown_commentary_letter_combinations(self):
+        # Combinações de commentary/letter com document_type não documentado
+        # não geram related_item até haver casos reais.
+        cases = [
+            ('le', 'commentary'),
+            ('le', 'letter'),
+            ('ct', 'letter'),
+            ('ra', 'commentary'),
+            ('ed', 'letter'),
+        ]
+        for type_code, related_article_type in cases:
+            with self.subTest(
+                    type_code=type_code,
+                    related_article_type=related_article_type):
+                article = _get_article({
+                    'v71': [{'_': type_code}],
+                    'v337': [{
+                        'l': 'pt',
+                        'd': '10.1590/S0034-89102010000400007',
+                    }],
+                })
+                related_documents = [
+                    {
+                        'id': '10.1590/target',
+                        'related_article_type': related_article_type,
+                        'ext_link_type': 'doi',
+                    },
+                ]
+                xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+                    ['pt'])
+
+                data = [article, xmlcrossref]
+                pipe = export_crossref.XMLProgramRelatedItemPipe()
+                with patch.object(
+                        Article,
+                        'related_documents',
+                        new_callable=PropertyMock,
+                        return_value=related_documents):
+                    raw, xml = pipe.transform(data)
+
+                self.assertIsNone(
+                    xml.find('.//program/related_item/inter_work_relation'))
+                self.assertIsNone(xml.find('.//program'))
+
+    def test_related_item_ignores_unmapped_related_article_types(self):
+        # Tipos ausentes de RELATED_ARTICLE_TYPE_RELATIONS não geram related_item
+        # nem um <program/> vazio.
+        related_documents = [
+            {'id': '10.1590/a', 'related_article_type': 'corrected-article'},
+            {'id': '10.1590/b', 'related_article_type': 'retracted-article'},
+            {'id': '10.1590/c', 'related_article_type': 'partial-retraction'},
+            {'id': '10.1590/d', 'related_article_type': 'addendum'},
+            {'id': '10.1590/e', 'related_article_type': 'expression-of-concern'},
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(['pt'])
+        article = _get_article({
+            'v337': [{
+                'l': 'pt',
+                'd': '10.1590/S0034-89102010000400007',
+            }],
+        })
+
+        data = [article, xmlcrossref]
+        pipe = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = pipe.transform(data)
+
+        self.assertEqual(
+            0,
+            len(xml.findall('.//program/related_item/inter_work_relation')))
+        self.assertIsNone(xml.find('.//program'))
+
+    def test_related_item_ignores_missing_related_article_type(self):
+        related_documents = [
+            {
+                'id': '10.1590/target',
+                'ext_link_type': 'doi',
+            },
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(['pt'])
+        article = _get_article({
+            'v337': [{
+                'l': 'pt',
+                'd': '10.1590/S0034-89102010000400007',
+            }],
+        })
+
+        data = [article, xmlcrossref]
+        pipe = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=related_documents):
+            raw, xml = pipe.transform(data)
+
+        self.assertEqual(
+            0,
+            len(xml.findall('.//program/related_item/inter_work_relation')))
+        self.assertIsNone(xml.find('.//program'))
+
+    def test_related_item_without_related_documents(self):
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+            ['pt', 'en', 'es'])
+
+        data = [self._article, xmlcrossref]
+        xmlcrossref = export_crossref.XMLProgramRelatedItemPipe()
+        with patch.object(
+                Article,
+                'related_documents',
+                new_callable=PropertyMock,
+                return_value=[]):
+            raw, xml = xmlcrossref.transform(data)
+
+        self.assertEqual(
+            0,
+            len(xml.findall(
+                './/program/related_item/inter_work_relation'
+            ))
+        )
+        self.assertEqual(
+            4,
+            len(xml.findall(
+                './/program/related_item/intra_work_relation'
+            ))
+        )
+
+    def test_related_item_includes_has_preprint_relation(self):
+        self._article.data['article']['v241'] = [
+            {
+                'i': '10.1590/SciELOPreprints.9348',
+                't': 'preprint',
+                'n': 'doi',
+            }
+        ]
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+            ['pt', 'en', 'es'])
+
+        data = [self._article, xmlcrossref]
+        xmlcrossref = export_crossref.XMLProgramRelatedItemPipe()
+        raw, xml = xmlcrossref.transform(data)
+
+        # main journal_article keeps its translations and gains the preprint
+        main_program = xml.findall('.//journal_article')[0].find('program')
+        relations = main_program.findall('related_item/intra_work_relation')
+        relation_types = [r.attrib.get('relationship-type') for r in relations]
+
+        self.assertIn('hasPreprint', relation_types)
+        preprint_node = next(
+            r for r in relations
+            if r.attrib.get('relationship-type') == 'hasPreprint'
+        )
+        self.assertEqual('doi', preprint_node.attrib.get('identifier-type'))
+        self.assertEqual('10.1590/SciELOPreprints.9348', preprint_node.text)
+
+        # translations should not get the hasPreprint relation
+        for journal_article in xml.findall('.//journal_article')[1:]:
+            translation_relations = journal_article.findall(
+                'program/related_item/intra_work_relation')
+            translation_types = [
+                r.attrib.get('relationship-type')
+                for r in translation_relations
+            ]
+            self.assertNotIn('hasPreprint', translation_types)
+
+    def test_related_item_without_preprint_does_not_emit_has_preprint(self):
+        # ensure no v241 entries -> no hasPreprint relation is emitted
+        self._article.data['article'].pop('v241', None)
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+            ['pt', 'en', 'es'])
+
+        data = [self._article, xmlcrossref]
+        xmlcrossref = export_crossref.XMLProgramRelatedItemPipe()
+        raw, xml = xmlcrossref.transform(data)
+
+        relation_types = [
+            r.attrib.get('relationship-type')
+            for r in xml.findall(
+                './/program/related_item/intra_work_relation')
+        ]
+        self.assertNotIn('hasPreprint', relation_types)
+
+    def test_related_item_ignores_non_preprint_related_articles(self):
+        self._article.data['article']['v241'] = [
+            {
+                'i': '10.1590/some-other.1234',
+                't': 'commentary',
+                'n': 'doi',
+            }
+        ]
+
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+            ['pt', 'en', 'es'])
+
+        data = [self._article, xmlcrossref]
+        xmlcrossref = export_crossref.XMLProgramRelatedItemPipe()
+
+        raw, xml = xmlcrossref.transform(data)
+
+        relation_types = [
+            r.attrib.get('relationship-type')
+            for r in xml.findall(
+                './/program/related_item/intra_work_relation')
+        ]
+        self.assertNotIn('hasPreprint', relation_types)
+
+
     def test_collection_for_multilingue_document(self):
         xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
             ['pt', 'en', 'es'], 'doi_data')
@@ -1346,6 +2360,51 @@ class ExportCrossRef_MultiLingueDoc_with_MultipleDOI_Tests(unittest.TestCase):
                 xml.findall('.//doi_data/collection/item/resource'), texts):
             with self.subTest(text):
                 self.assertEqual(res.text, text)
+
+    def test_text_mining_uses_collection_pdf_url(self):
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+            ['pt', 'en', 'es'], 'doi_data')
+
+        data = [self._article, xmlcrossref]
+        raw, xml = export_crossref.XMLTextMiningPipe().transform(data)
+
+        texts = [
+            "http://www.scielo.br/scielo.php?script=sci_pdf"
+            "&pid=S0034-89102010000400007&tlng=pt",
+            "http://www.scielo.br/scielo.php?script=sci_pdf"
+            "&pid=S0034-89102010000400007&tlng=en",
+            "http://www.scielo.br/scielo.php?script=sci_pdf"
+            "&pid=S0034-89102010000400007&tlng=es",
+        ]
+        collections = xml.findall(
+            './/doi_data/collection[@property="text-mining"]')
+        self.assertEqual(3, len(collections))
+        for collection, text in zip(collections, texts):
+            with self.subTest(text):
+                resource = collection.find('item/resource')
+                self.assertEqual(text, resource.text)
+                self.assertEqual('application/pdf', resource.get('mime_type'))
+                self.assertEqual('vor', resource.get('content_version'))
+
+    def test_text_mining_uses_same_url_as_similarity_check(self):
+        xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+            ['pt', 'en', 'es'], 'doi_data')
+
+        data = [self._article, xmlcrossref]
+        export_crossref.XMLCollectionPipe().transform(data)
+        raw, xml = export_crossref.XMLTextMiningPipe().transform(data)
+
+        crawler = xml.findall(
+            './/doi_data/collection[@property="crawler-based"]')
+        mining = xml.findall(
+            './/doi_data/collection[@property="text-mining"]')
+        self.assertEqual(3, len(crawler))
+        self.assertEqual(3, len(mining))
+        for crawler_collection, mining_collection in zip(crawler, mining):
+            crawler_url = crawler_collection.findtext('item/resource')
+            mining_url = mining_collection.findtext('item/resource')
+            self.assertNotIn('format=xml', mining_url)
+            self.assertEqual(crawler_url, mining_url)
 
     def test_citations_for_multilingue_document(self):
         xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
@@ -1429,6 +2488,7 @@ class ExportCrossRef_MultiLingueDoc_with_DOI_pt_es_Tests(unittest.TestCase):
                 }
             },
             "collection": "scl",
+            "code": "S0034-89102010000400007",
             "doi": "10.1590/S0034-89102010000400007",
             "body": {
                 "pt": "Body PT",
@@ -1862,13 +2922,13 @@ class ExportCrossRef_MultiLingueDoc_with_DOI_pt_es_Tests(unittest.TestCase):
              "Perfil epidemiológico de los pacientes en terapia"
              " renal substitutiva en Brasil, 2000-2004",
              0,
-             "isTranslationOf",
+             "hasTranslation",
              ),
             ('10.1590/S0034-89102010000400007',
              "Perfil epidemiológico dos pacientes em terapia"
              " renal substitutiva no Brasil, 2000-2004",
              1,
-             "hasTranslation",
+             "isTranslationOf",
              ),
         ]
         self.assertEqual(
@@ -2080,6 +3140,345 @@ class ExportCrossRef_XMLVolumePipe_Tests(unittest.TestCase):
             b'<doi_batch><body><journal><journal_issue/></journal></body></doi_batch>',
             ET.tostring(xml))
 
+class ExportCrossRef_XMLCrossmarkUpdatesPipe_Tests(unittest.TestCase):
+    POLICY_DOI = '10.1590/crossmark-policy'
+
+    def setUp(self):
+        self.xmlcrossref = create_xmlcrossref_with_n_journal_article_element(
+            ['pt'], 'publisher_item')
+        self.raw = Mock(
+            related_documents=[],
+            document_type='undefined',
+            document_publication_date='2026-09-22',
+            scielo_domain='www.scielo.br',
+            collection_acronym='scl',
+        )
+        self.pipe = export_crossref.XMLCrossmarkUpdatesPipe()
+        self.related_article = Mock(
+            publication_date='2026-09-22',
+        )
+        self.related_article_patch = patch.object(
+            self.pipe,
+            '_get_related_article',
+            return_value=self.related_article,
+        )
+        self.related_article_patch.start()
+
+    def tearDown(self):
+        self.related_article_patch.stop()
+
+    def transform(self, raw=None, xml=None, policy_doi=None):
+        with patch.object(
+                self.pipe, '_get_policy_doi', return_value=policy_doi):
+            return self.pipe.transform([
+                raw or self.raw,
+                xml if xml is not None else self.xmlcrossref,
+            ])
+
+    def test_resolve_all_supported_related_article_types(self):
+        cases = [
+            ('corrected-article', 'correction'),
+            ('retracted-article', 'retraction'),
+            ('partial-retraction', 'partial_retraction'),
+            ('addended-article', 'addendum'),
+            ('addendum', 'addendum'),
+            ('expression-of-concern', 'expression_of_concern'),
+        ]
+
+        for related_article_type, expected in cases:
+            with self.subTest(related_article_type=related_article_type):
+                result = self.pipe._resolve_update_type(
+                    {'related_article_type': related_article_type},
+                    'undefined',
+                )
+                self.assertEqual(expected, result)
+
+    def test_resolve_generic_correction_targets_only_for_corrections(self):
+        for related_article_type in ('article', 'review-article'):
+            with self.subTest(related_article_type=related_article_type):
+                related_article = {
+                    'related_article_type': related_article_type,
+                }
+                self.assertEqual(
+                    'correction',
+                    self.pipe._resolve_update_type(
+                        related_article, 'correction'),
+                )
+                self.assertIsNone(
+                    self.pipe._resolve_update_type(
+                        related_article, 'research-article'),
+                )
+
+    def test_do_not_infer_update_types_missing_from_article_meta(self):
+        unsupported_types = (
+            'clarification',
+            'corrigendum',
+            'erratum',
+            'new_edition',
+            'new_version',
+            'removal',
+            'withdrawal',
+        )
+
+        for related_article_type in unsupported_types:
+            with self.subTest(related_article_type=related_article_type):
+                self.assertIsNone(self.pipe._resolve_update_type(
+                    {'related_article_type': related_article_type},
+                    'undefined',
+                ))
+
+    def test_get_related_article_by_doi_from_thrift_server(self):
+        client = Mock()
+        client.get_article.return_value = json.dumps({
+            'collection': 'scl',
+            'article': {
+                'v223': [{'_': '20260922'}],
+            },
+        })
+
+        with patch.object(
+                export_crossref, 'ARTICLEMETA_THRIFT_HOST',
+                'articlemeta-thriftserver'), patch.object(
+                export_crossref, 'ARTICLEMETA_THRIFT_PORT', 11620), patch.object(
+                export_crossref, 'ARTICLEMETA_THRIFT_TIMEOUT', 5000), patch.object(
+                    export_crossref,
+                    'make_client',
+                    return_value=client) as make_client:
+                article = (
+                    export_crossref.XMLCrossmarkUpdatesPipe
+                    ._get_related_article('10.1590/original', 'scl')
+                )
+
+        make_client.assert_called_once_with(
+            export_crossref.articlemeta_thrift.ArticleMeta,
+            'articlemeta-thriftserver',
+            11620,
+            timeout=5000,
+        )
+        client.get_article.assert_called_once_with(
+            '10.1590/original',
+            'scl',
+            False,
+            '',
+            False,
+        )
+        client.close.assert_called_once_with()
+        self.assertEqual('2026-09-22', article.document_publication_date)
+
+    def test_complete_partial_publication_date_with_day(self):
+        self.assertEqual(
+            '2013-10-01',
+            self.pipe._complete_update_date('2013-10'),
+        )
+        self.assertEqual(
+            '2013-01-01',
+            self.pipe._complete_update_date('2013'),
+        )
+        self.assertEqual(
+            '2026-09-22',
+            self.pipe._complete_update_date('2026-09-22'),
+        )
+
+        self.related_article.publication_date = '2013-10'
+        self.raw.related_documents = [{
+            'id': '10.1590/corrected',
+            'related_article_type': 'corrected-article',
+            'ext_link_type': 'doi',
+        }]
+
+        _, xml = self.transform(policy_doi=self.POLICY_DOI)
+        update = xml.find('.//updates/update')
+        self.assertEqual('2013-10-01', update.get('date'))
+
+    def test_create_multiple_updates_in_schema_order(self):
+        self.raw.related_documents = [
+            {
+                'id': '10.1590/corrected',
+                'related_article_type': 'corrected-article',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/retracted',
+                'related_article_type': 'retracted-article',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/partial',
+                'related_article_type': 'partial-retraction',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/addendum',
+                'related_article_type': 'addendum',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/concern',
+                'related_article_type': 'expression-of-concern',
+                'ext_link_type': 'doi',
+            },
+        ]
+
+        _, xml = self.transform(policy_doi=self.POLICY_DOI)
+
+        journal_article = xml.find('.//journal_article')
+        self.assertEqual(
+            ['publisher_item', 'crossmark'],
+            [child.tag for child in journal_article],
+        )
+        crossmark = journal_article.find('crossmark')
+        self.assertEqual(
+            ['crossmark_policy', 'crossmark_domains', 'updates'],
+            [child.tag for child in crossmark],
+        )
+        self.assertEqual(
+            self.POLICY_DOI,
+            crossmark.findtext('crossmark_policy'),
+        )
+        self.assertEqual(
+            'www.scielo.br',
+            crossmark.findtext(
+                'crossmark_domains/crossmark_domain/domain'),
+        )
+        updates = crossmark.findall('updates/update')
+        self.assertEqual(
+            [
+                'correction',
+                'retraction',
+                'partial_retraction',
+                'addendum',
+                'expression_of_concern',
+            ],
+            [update.get('type') for update in updates],
+        )
+        self.assertEqual(
+            ['2026-09-22'] * 5,
+            [update.get('date') for update in updates],
+        )
+
+    def test_ignore_inverse_non_doi_and_missing_identifier_relations(self):
+        self.raw.related_documents = [
+            {
+                'id': '10.1590/correction',
+                'related_article_type': 'correction-forward',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/retraction',
+                'related_article_type': 'retraction-forward',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/retracted',
+                'related_article_type': 'retracted-forward',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '10.1590/concern',
+                'related_article_type': 'object-of-concern',
+                'ext_link_type': 'doi',
+            },
+            {
+                'id': '978-65-00-00000-0',
+                'related_article_type': 'addendum',
+                'ext_link_type': 'isbn',
+            },
+            {
+                'related_article_type': 'corrected-article',
+                'ext_link_type': 'doi',
+            },
+        ]
+
+        _, xml = self.transform(policy_doi=self.POLICY_DOI)
+
+        crossmark = xml.find('.//crossmark')
+        self.assertEqual(
+            ['crossmark_policy', 'crossmark_domains'],
+            [child.tag for child in crossmark],
+        )
+        self.assertIsNone(crossmark.find('updates'))
+
+    def test_policy_is_required_and_domain_and_updates_are_optional(self):
+        self.raw.related_documents = [{
+            'id': '10.1590/corrected',
+            'related_article_type': 'corrected-article',
+            'ext_link_type': 'doi',
+        }]
+
+        _, missing_policy = self.transform(policy_doi=None)
+        self.assertIsNone(missing_policy.find('.//crossmark'))
+
+        self.raw.scielo_domain = None
+        _, missing_domain = self.transform(policy_doi=self.POLICY_DOI)
+        crossmark = missing_domain.find('.//crossmark')
+        self.assertEqual(
+            ['crossmark_policy', 'updates'],
+            [child.tag for child in crossmark],
+        )
+
+        xml = create_xmlcrossref_with_n_journal_article_element(
+            ['pt'], 'publisher_item')
+        self.raw.scielo_domain = 'www.scielo.br'
+        self.related_article.publication_date = None
+        _, missing_date = self.transform(xml=xml, policy_doi=self.POLICY_DOI)
+        crossmark = missing_date.find('.//crossmark')
+        self.assertEqual(
+            ['crossmark_policy', 'crossmark_domains'],
+            [child.tag for child in crossmark],
+        )
+        self.assertIsNone(crossmark.find('updates'))
+
+    def test_move_access_indicators_and_funding_to_custom_metadata(self):
+        self.raw.related_documents = [{
+            'id': '10.1590/corrected',
+            'related_article_type': 'corrected-article',
+            'ext_link_type': 'doi',
+        }]
+        self.raw.project_sponsor = [{'orgname': 'CNPQ'}]
+        self.raw.award_ids = ['123']
+        access_program = ET.Element(
+            '{http://www.crossref.org/AccessIndicators.xsd}program')
+        self.xmlcrossref.find('.//journal_article').append(access_program)
+
+        _, xml = self.transform(policy_doi=self.POLICY_DOI)
+        _, xml = export_crossref.XMLFundingDataPipe().transform(
+            [self.raw, xml])
+
+        journal_article = xml.find('.//journal_article')
+        crossmark = journal_article.find('crossmark')
+        custom_metadata = crossmark.find('custom_metadata')
+        self.assertEqual(
+            [
+                '{http://www.crossref.org/fundref.xsd}program',
+                '{http://www.crossref.org/AccessIndicators.xsd}program',
+            ],
+            [child.tag for child in custom_metadata],
+        )
+        direct_programs = [
+            child for child in journal_article
+            if ET.QName(child).namespace in (
+                'http://www.crossref.org/fundref.xsd',
+                'http://www.crossref.org/AccessIndicators.xsd',
+            )
+        ]
+        self.assertEqual([], direct_programs)
+
+    def test_add_crossmark_only_to_original_language_article(self):
+        self.raw.related_documents = [{
+            'id': '10.1590/corrected',
+            'related_article_type': 'corrected-article',
+            'ext_link_type': 'doi',
+        }]
+        xml = create_xmlcrossref_with_n_journal_article_element(
+            ['pt', 'es'], 'publisher_item')
+
+        _, xml = self.transform(xml=xml, policy_doi=self.POLICY_DOI)
+
+        journal_articles = xml.findall('.//journal_article')
+        self.assertIsNotNone(journal_articles[0].find('crossmark'))
+        self.assertIsNone(journal_articles[1].find('crossmark'))
+
+
 class ExportCrossRef_XMLFundingData_Tests(unittest.TestCase):
     def setUp(self):
         namespace_map = {
@@ -2095,14 +3494,14 @@ class ExportCrossRef_XMLFundingData_Tests(unittest.TestCase):
         ET.register_namespace('fr', "http://www.crossref.org/fundref.xsd")
 
         self.xmlcrossref =  ET.Element(
-            '{http://www.crossref.org/schema/4.4.0}doi_batch',
+            '{http://www.crossref.org/schema/5.5.0}doi_batch',
             nsmap=namespace_map,
             attrib={
                 '{http://www.w3.org/2001/XMLSchema-instance}schemaLocation': (
-                    "http://www.crossref.org/schema/4.4.0 "
-                    "http://www.crossref.org/schemas/crossref4.4.0.xsd"
+                    "http://www.crossref.org/schema/5.5.0 "
+                    "https://data.crossref.org/schemas/crossref5.5.0.xsd"
                 ),
-                'version': '4.4.0'
+                'version': '5.5.0'
             }
         )
         journal = ET.Element('journal')
@@ -2114,7 +3513,7 @@ class ExportCrossRef_XMLFundingData_Tests(unittest.TestCase):
         journal_article.append(publisher_item)
         journal_article.append(xxx)
         journal.append(journal_article)
-        
+
         body.append(journal)
         self.xmlcrossref.append(body)
 
@@ -2145,7 +3544,7 @@ class ExportCrossRef_XMLFundingData_Tests(unittest.TestCase):
 
         _xmlcrossref = export_crossref.XMLFundingDataPipe()
         raw, xml = _xmlcrossref.transform(data)
-        
+
         publisher_item = xml.xpath(".//journal_article/publisher_item")[-1]
 
         self.assertEqual(publisher_item.getnext().find("*").tag, "{http://www.crossref.org/fundref.xsd}assertion")

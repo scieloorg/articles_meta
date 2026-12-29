@@ -1,17 +1,45 @@
 # coding: utf-8
-from lxml import etree as ET
-import re
+import json
+import logging
 import os
+import re
 import uuid
 from copy import deepcopy
 from datetime import datetime
 from itertools import product
 
-from xylose.scielodocument import UnavailableMetadataException
 import plumber
+import thriftpy2
+from langdetect import DetectorFactory, LangDetectException, detect
+from lxml import etree as ET
+from thriftpy2.rpc import make_client
+from xylose.scielodocument import Article, UnavailableMetadataException
+
+from articlemeta.controller import DataBroker, get_dbconn
+
+logger = logging.getLogger(__name__)
+
+DetectorFactory.seed = 0
 
 SUPPLBEG_REGEX = re.compile(r'^0 ')
 SUPPLEND_REGEX = re.compile(r' 0$')
+
+articlemeta_thrift = thriftpy2.load(
+    os.path.join(
+        os.path.dirname(__file__), 'thrift', 'articlemeta.thrift'
+    ),
+    module_name='articlemeta_crossref_thrift',
+)
+
+ARTICLEMETA_THRIFT_HOST = os.environ.get(
+    'ARTICLEMETA_THRIFT_HOST', '127.0.0.1'
+)
+ARTICLEMETA_THRIFT_PORT = int(
+    os.environ.get('ARTICLEMETA_THRIFT_PORT', '11620')
+)
+ARTICLEMETA_THRIFT_TIMEOUT = int(
+    os.environ.get('ARTICLEMETA_THRIFT_TIMEOUT', '3000')
+)
 
 
 class SetupDoiBatchPipe(plumber.Pipe):
@@ -27,9 +55,13 @@ class SetupDoiBatchPipe(plumber.Pipe):
         }
 
         el = ET.Element('doi_batch', nsmap=nsmap)
-        el.set('version', '4.4.0')
-        el.set('xmlns', 'http://www.crossref.org/schema/4.4.0')
-        el.set('{http://www.w3.org/2001/XMLSchema-instance}schemaLocation', 'http://www.crossref.org/schema/4.4.0 http://www.crossref.org/schemas/crossref4.4.0.xsd')
+        el.set('version', '5.5.0')
+        el.set('xmlns', 'http://www.crossref.org/schema/5.5.0')
+        el.set(
+            '{http://www.w3.org/2001/XMLSchema-instance}schemaLocation',
+            'http://www.crossref.org/schema/5.5.0 '
+            'https://data.crossref.org/schemas/crossref5.5.0.xsd'
+        )
 
         return data, el
 
@@ -79,7 +111,7 @@ class XMLTimeStampPipe(plumber.Pipe):
 
         el = ET.Element('timestamp')
 
-        el.text = datetime.now().strftime('%Y%m%d%H%M%S')
+        el.text = datetime.now().strftime('%Y%m%d%H%M%S%f')[:17]
 
         xml.find('./head').append(el)
 
@@ -204,7 +236,7 @@ class XMLJournalIssuePipe(plumber.Pipe):
         try:
             if raw.issue.is_ahead_of_print:
                 raise plumber.UnmetPrecondition()
-        except UnavailableMetadataException as e:
+        except UnavailableMetadataException:
             raise plumber.UnmetPrecondition()
 
     @plumber.precondition(precond)
@@ -308,18 +340,45 @@ class XMLIssuePipe(plumber.Pipe):
         return data
 
 
+def original_language_or_none(raw):
+    try:
+        return raw.original_language()
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def iter_doi_and_lang(raw):
+    """Pares ``(idioma, doi)`` para cada ``journal_article``.
+
+    Usa ``doi_and_lang`` quando houver 1..N DOIs. Sem DOI, devolve um
+    único par com o idioma original e ``doi=None`` (fallback de PID).
+    """
+    items = list(raw.doi_and_lang or [])
+    if items:
+        return items
+    return [(original_language_or_none(raw), None)]
+
+
+def zip_doi_data(xml, raw):
+    nodes = xml.findall('./body/journal//journal_article/doi_data')
+    return zip(nodes, iter_doi_and_lang(raw))
+
+
 class XMLJournalArticlePipe(plumber.Pipe):
+
+    @staticmethod
+    def _create_journal_article(language=None):
+        el = ET.Element('journal_article')
+        if language:
+            el.set('language', language)
+        el.set('publication_type', 'full_text')
+        return el
 
     def transform(self, data):
         raw, xml = data
-
         journal = xml.find('./body/journal')
-        for item in raw.doi_and_lang:
-            el = ET.Element('journal_article')
-            el.set('language', item[0])
-            el.set('publication_type', 'full_text')
-            el.set('reference_distribution_opts', 'any')
-            journal.append(el)
+        for lang, _doi in iter_doi_and_lang(raw):
+            journal.append(self._create_journal_article(lang))
         return data
 
 
@@ -352,55 +411,94 @@ def title_doi_lang(raw):
     return items
 
 
-def _get_langs_ordered_by_priority(raw):
-    other_langs = list((raw.translated_titles() or {}).keys())
-    article_langs = [raw.original_language()] + other_langs
-    main_langs = []
-    for lang in ["en", "pt", "es"] + article_langs:
-        if lang in article_langs and lang not in main_langs:
-            main_langs.append(lang)
-    return main_langs
+def _correct_article_title_languages(raw):
+    """
+    Retorna o idioma original e os títulos com seus idiomas corrigidos.
+
+    Se houver v12 para v40, confia nas etiquetas existentes. Caso contrário,
+    usa o idioma detectado no texto de cada título.
+    """
+    original_lang = raw.original_language()
+    raw_titles = {original_lang: raw.original_title()}
+    raw_titles.update(raw.translated_titles() or {})
+    titles = {
+        lang: title.strip()
+        for lang, title in raw_titles.items()
+        if (title or '').strip()
+    }
+
+    if original_lang in titles:
+        return {
+            "original_language": original_lang,
+            "titles": titles,
+        }
+
+    corrected_titles = {}
+    for lang, title in titles.items():
+        corrected_lang = _detect_title_language(title) or lang
+        corrected_titles.setdefault(corrected_lang, title)
+
+    return {
+        "original_language": original_lang,
+        "titles": corrected_titles,
+    }
+
+
+def _v12_languages(raw):
+    """Idiomas dos títulos como registrados em v12, antes da correção."""
+    titles = {raw.original_language(): raw.original_title()}
+    titles.update(raw.translated_titles() or {})
+    return [lang for lang, title in titles.items() if (title or '').strip()]
+
+
+def _detect_title_language(title):
+    try:
+        return detect(title)
+    except LangDetectException:
+        return None
 
 
 class XMLArticleTitlePipe(plumber.Pipe):
     """
-    Create `<title>` and `<original_language_title/>`
-    `<title>` contains the article title related to the corresponding DOI
-    `<original_language_title>` is a title different from `<title>`, select the
-    first title from a priority list: en, pt, es, other article title languages
+    ``<title>`` no idioma do journal_article.
+
+    ``<original_language_title>`` só nas versões traduzidas, com o título
+    do idioma original (v40).
+
+    Sem título no idioma do journal_article, usa o primeiro título disponível
+    (ordem de v12) e registra um aviso, pois v40 e v12 estão inconsistentes.
     """
 
     def transform(self, data):
         raw, xml = data
-        nodes = xml.findall('.//journal_article')
+        title_data = _correct_article_title_languages(raw)
+        titles = title_data["titles"]
+        original_lang = title_data["original_language"]
+        original_title = titles.get(original_lang)
 
-        article_titles = {raw.original_language(): raw.original_title()}
-        article_titles.update(raw.translated_titles() or {})
-        langs_ordered_by_priority = _get_langs_ordered_by_priority(raw)
+        for journal_article in xml.findall('.//journal_article'):
+            article_lang = journal_article.get('language')
+            titles_node = journal_article.find('./titles')
 
-        for ja in nodes:
-            ja_lang = ja.get("language")
+            title = titles.get(article_lang)
+            if not title and titles:
+                title = next(iter(titles.values()))
+                logger.warning(
+                    'Crossref %s: sem título em %s (v40: %s, v12: %s); '
+                    'usando o primeiro título disponível',
+                    raw.publisher_id, article_lang, original_lang,
+                    ', '.join(_v12_languages(raw)),
+                )
 
-            node = ja.find('./titles')
+            title_el = ET.Element('title')
+            title_el.text = title or '[NO TITLE AVAILABLE]'
+            titles_node.append(title_el)
 
-            # create `<title>` which content is a title in a language equal to `ja_lang`
-            el = ET.Element('title')
-            el.text = article_titles.get(ja_lang) or '[NO TITLE AVAILABLE]'
-            node.append(el)
-
-            for lang in langs_ordered_by_priority:
-                if ja_lang == lang:
-                    continue
-
-                # create `<original_language_title>` which content is
-                # a title in a language different from `ja_lang`
-                # (http://support.crossref.org/hc/requests/407513)
-                alt_title = ET.Element('original_language_title')
-                alt_title.set('language', lang)
-                alt_title.text = article_titles.get(lang) or '[NO TITLE AVAILABLE]'
-                node.append(alt_title)
-                # select only the first title
-                break
+            if article_lang != original_lang:
+                alt_el = ET.Element('original_language_title')
+                alt_el.set('language', original_lang)
+                alt_el.text = original_title
+                titles_node.append(alt_el)
 
         return data
 
@@ -419,6 +517,30 @@ class XMLArticleContributorsPipe(plumber.Pipe):
 
         if not raw.authors:
             raise plumber.UnmetPrecondition()
+
+    @staticmethod
+    def _create_institution(affiliation):
+        institution_name = affiliation.get('institution')
+        if not institution_name or not institution_name.strip():
+            return None
+
+        institution = ET.Element('institution')
+
+        name = ET.Element('institution_name')
+        name.text = institution_name
+        institution.append(name)
+
+        place_parts = [
+            affiliation.get(field)
+            for field in ('city', 'state', 'country')
+            if affiliation.get(field) and affiliation.get(field).strip()
+        ]
+        if place_parts:
+            place = ET.Element('institution_place')
+            place.text = ', '.join(place_parts)
+            institution.append(place)
+
+        return institution
 
     @plumber.precondition(precond)
     def transform(self, data):
@@ -465,29 +587,20 @@ class XMLArticleContributorsPipe(plumber.Pipe):
             author_index = [i.upper() for i in authors.get('xref', []) or []]
 
             if raw.affiliations:
-                affs_list = []
+                affiliations = ET.Element('affiliations')
                 for aff in raw.affiliations:
-                    affiliation = ET.Element('affiliation')
-                    if 'index' not in aff:
+                    affiliation_index = aff.get('index')
+                    if not affiliation_index:
                         continue
-                    if aff['index'].upper() in author_index:
-                        aff_list = []
-                        if 'institution' in aff:
-                            aff_list.append(aff['institution'])
-                        if 'addr_line' in aff:
-                            aff_list.append(aff['addr_line'])
-                        if 'country' in aff:
-                            aff_list.append(aff['country'])
+                    if affiliation_index.upper() not in author_index:
+                        continue
 
-                        aff_info = ',  '.join(aff_list)
-                        if len(aff_info.strip()) == 0:
-                            continue
-                        affs_list.append(aff_info)
+                    institution = self._create_institution(aff)
+                    if institution is not None:
+                        affiliations.append(institution)
 
-                affs = '; '.join(affs_list)
-                if len(affs) > 0:
-                    affiliation.text = affs
-                    author.append(affiliation)
+                if len(affiliations):
+                    author.append(affiliations)
 
             if 'orcid' in authors and authors['orcid']:
                 orcid = ET.Element('ORCID')
@@ -727,15 +840,26 @@ class XMLDOIDataPipe(plumber.Pipe):
 
 class XMLDOIPipe(plumber.Pipe):
 
+    DOI_PREFIX = '10.1590'
+
+    def _fallback_doi(self, raw):
+        pid = raw.data.get('code')
+        if not pid:
+            return None
+        return '{}/{}'.format(self.DOI_PREFIX, pid)
+
+    @staticmethod
+    def _append_doi(doi_data_elem, doi_value):
+        doi = ET.Element('doi')
+        doi.text = doi_value
+        doi_data_elem.append(doi)
+
     def transform(self, data):
         raw, xml = data
-
-        nodes = xml.findall('./body/journal//journal_article/doi_data')
-        for doi_data_elem, doi_and_lang in zip(nodes, raw.doi_and_lang):
-            doi = ET.Element('doi')
-            doi.text = doi_and_lang[1]
-            doi_data_elem.append(doi)
-
+        for doi_data_elem, (_lang, doi_value) in zip_doi_data(xml, raw):
+            value = doi_value or self._fallback_doi(raw)
+            if value:
+                self._append_doi(doi_data_elem, value)
         return data
 
 
@@ -746,23 +870,26 @@ class XMLResourcePipe(plumber.Pipe):
     def precond(data):
         raw, xml = data
         try:
-            if not raw.scielo_domain or not raw.publisher_id:
+            if not raw.scielo_domain or not raw.data.get('code'):
                 raise plumber.UnmetPrecondition()
-        except:
+        except Exception:
             raise plumber.UnmetPrecondition()
+
+    def _resource_url(self, raw, lang):
+        pid = raw.data.get('code')
+        if not raw.scielo_domain or not pid or not lang:
+            return None
+        return self.ARTICLE_URL.format(raw.scielo_domain, pid, lang)
 
     @plumber.precondition(precond)
     def transform(self, data):
         raw, xml = data
-
-        nodes = xml.findall('./body/journal//journal_article/doi_data')
-        for doi_data_elem, doi_and_lang in zip(nodes, raw.doi_and_lang):
-            resource = ET.Element('resource')
-            resource.text = self.ARTICLE_URL.format(
-                    raw.scielo_domain, raw.publisher_id, doi_and_lang[0]
-                )
-            doi_data_elem.append(resource)
-
+        for doi_data_elem, (lang, _doi) in zip_doi_data(xml, raw):
+            url = self._resource_url(raw, lang)
+            if url:
+                resource = ET.Element('resource')
+                resource.text = url
+                doi_data_elem.append(resource)
         return data
 
 
@@ -796,6 +923,39 @@ class XMLCollectionPipe(plumber.Pipe):
             )
             doi_data.append(collection)
 
+        return data
+
+
+class XMLTextMiningPipe(plumber.Pipe):
+    """Deposita a URL do PDF em ``collection property="text-mining"``.
+
+    A URL é a mesma de ``XMLCollectionPipe``.
+    """
+
+    @staticmethod
+    def _create_collection(url):
+        resource = ET.Element('resource')
+        resource.set('mime_type', 'application/pdf')
+        resource.set('content_version', 'vor')
+        resource.text = url
+
+        item = ET.Element('item')
+        item.append(resource)
+
+        collection = ET.Element('collection')
+        collection.set('property', 'text-mining')
+        collection.append(item)
+        return collection
+
+    def transform(self, data):
+        raw, xml = data
+        for doi_data, doi_and_lang in zip(
+                xml.findall('.//journal_article/doi_data'),
+                raw.doi_and_lang):
+            url = XMLCollectionPipe.ARTICLE_PDF.format(
+                raw.scielo_domain, raw.publisher_id, doi_and_lang[0]
+            )
+            doi_data.append(self._create_collection(url))
         return data
 
 
@@ -1127,80 +1287,404 @@ class XMLClosePipe(plumber.Pipe):
 
 
 class XMLProgramRelatedItemPipe(plumber.Pipe):
+    RELATIONS_NAMESPACE = 'http://www.crossref.org/relations.xsd'
+
+    # Relações derivadas do atributo `related-article-type` do
+    # <related-article> (vocabulário SciELO/JATS, o mesmo da tabela do manual
+    # de marcação). Cada valor mapeia para (elemento_crossref, relationship-type).
+    #
+    # Os valores "commentary" e "letter" se repetem na especificação SciELO e
+    # são desambiguados pelo `document_type` do documento CORRENTE (valores de
+    # choices.article_types do xylose, além de "reply" quando aplicável).
+    # Somente combinações conhecidas/documentadas são emitidas; demais
+    # combinações são ignoradas até haver casos reais.
+    # Tipos ausentes deste dicionário não geram related_item.
+    RELATED_ARTICLE_TYPE_RELATIONS = {
+        'commentary-article': ('inter_work_relation', 'isCommentOn'),
+        'reply': ('inter_work_relation', 'isReplyTo'),
+        'reviewed-article': ('inter_work_relation', 'isReviewOf'),
+        'peer-reviewed-material': ('inter_work_relation', 'isReviewOf'),
+        'reviewer-report': ('inter_work_relation', 'hasReview'),
+        'preprint': ('intra_work_relation', 'hasPreprint'),
+        'commentary': {
+            'article-commentary': ('inter_work_relation', 'isCommentOn'),
+            'commentary-article': ('inter_work_relation', 'isCommentOn'),
+            'research-article': ('inter_work_relation', 'hasComment'),
+            'reply': ('inter_work_relation', 'isReplyTo'),
+        },
+        'letter': {
+            'article-commentary': ('inter_work_relation', 'isCommentOn'),
+            'commentary-article': ('inter_work_relation', 'isCommentOn'),
+            'reply': ('inter_work_relation', 'isReplyTo'),
+            'undefined': ('inter_work_relation', 'isReplyTo'),
+        },
+        'article': {
+            'letter': ('inter_work_relation', 'isCommentOn'),
+        },
+        'book': {
+            'book-review': ('inter_work_relation', 'isReviewOf'),
+        },
+        'article-commentary': ('inter_work_relation', 'isCommentOn'),
+    }
+
+    @classmethod
+    def _resolve_relation(cls, related_article, current_document_type):
+        """Resolve (elemento, relationship-type) do Crossref para um documento
+        relacionado.
+
+        Usa o `related-article-type` do documento relacionado como fonte
+        primária e o `current_document_type` do documento corrente para desambiguar
+        os valores que se repetem na especificação SciELO (ex.: "letter" e
+        "commentary"). Combinações não mapeadas retornam ``None``.
+        """
+        related_article_type = related_article.get('related_article_type')
+        if not related_article_type:
+            return None
+
+        relation = cls.RELATED_ARTICLE_TYPE_RELATIONS.get(related_article_type)
+        if relation is None:
+            return None
+
+        if isinstance(relation, dict):
+            return relation.get(current_document_type)
+
+        return relation
 
     def transform(self, data):
         raw, xml = data
         data = self._transform_original(data)
+        data = self._transform_related_articles(data)
         data = self._transform_translations(data)
         return data
+
+    @classmethod
+    def _create_program(cls):
+        program_node = ET.Element('program')
+        program_node.set('xmlns', cls.RELATIONS_NAMESPACE)
+        return program_node
+
+    @classmethod
+    def _get_or_create_program(cls, journal_article_node):
+        program_node = journal_article_node.find('program')
+        if program_node is None:
+            program_node = cls._create_program()
+            journal_article_node.append(program_node)
+        return program_node
+
+    @staticmethod
+    def _create_related_item(
+            relation_element,
+            relationship_type,
+            identifier,
+            identifier_type='doi',
+            description=None):
+        related_item_node = ET.Element('related_item')
+
+        if description is not None:
+            description_node = ET.Element('description')
+            description_node.text = description
+            related_item_node.append(description_node)
+
+        relation_node = ET.Element(relation_element)
+        relation_node.set('relationship-type', relationship_type)
+        relation_node.set('identifier-type', identifier_type)
+        relation_node.text = identifier
+        related_item_node.append(relation_node)
+
+        return related_item_node
 
     def _transform_original(self, data):
         raw, xml = data
 
-        # first journal_article (main)
         journal_article_node = xml.find('.//journal_article')
-
-        # program
-        program_node = ET.Element("program")
-        program_node.set('xmlns',  'http://www.crossref.org/relations.xsd')
 
         original_language = raw.original_language()
         translated_titles = raw.translated_titles() or {}
+        program_node = None
         for lang, doi in raw.doi_and_lang:
             if lang == original_language:
                 continue
 
-            # program/related_item
-            related_item_node = ET.Element('related_item')
+            program_node = self._get_or_create_program(journal_article_node)
 
-            # program/related_item/description
-            description_node = ET.Element('description')
-            description_node.text = translated_titles.get(lang)
-            related_item_node.append(description_node)
-
-            # program/related_item/intra_work_relation
-            intra_work_relation_node = ET.Element('intra_work_relation')
-            intra_work_relation_node.set(
-                'relationship-type', 'isTranslationOf')
-            intra_work_relation_node.set('identifier-type', 'doi')
-            intra_work_relation_node.text = doi
-            related_item_node.append(intra_work_relation_node)
-
-            program_node.append(related_item_node)
-
-        journal_article_node.append(program_node)
+            program_node.append(self._create_related_item(
+                'intra_work_relation',
+                'hasTranslation',
+                doi,
+                description=translated_titles.get(lang),
+            ))
 
         return data
 
     def _transform_translations(self, data):
         raw, xml = data
 
-        # program
-        program_node = ET.Element("program")
-        program_node.set('xmlns',  'http://www.crossref.org/relations.xsd')
-
-        # program/related_item
-        related_item_node = ET.Element('related_item')
-
-        # program/related_item/description
-        description_node = ET.Element('description')
-        description_node.text = raw.original_title()
-        related_item_node.append(description_node)
-
-        # program/related_item/intra_work_relation
-        intra_work_relation_node = ET.Element('intra_work_relation')
-        intra_work_relation_node.set(
-            'relationship-type', 'hasTranslation')
-        intra_work_relation_node.set('identifier-type', 'doi')
-        intra_work_relation_node.text = raw.doi
-        related_item_node.append(intra_work_relation_node)
-
-        program_node.append(related_item_node)
-
         for journal_article_node in xml.findall('.//journal_article')[1:]:
-            journal_article_node.append(deepcopy(program_node))
+            program_node = self._create_program()
+            program_node.append(self._create_related_item(
+                'intra_work_relation',
+                'isTranslationOf',
+                raw.doi,
+                description=raw.original_title(),
+            ))
+            journal_article_node.append(program_node)
 
         return data
+
+    def _transform_related_articles(self, data):
+        raw, xml = data
+        related_articles = getattr(raw, 'related_documents', None)
+
+        if not related_articles:
+            return data
+
+        current_document_type = getattr(raw, 'document_type', None)
+
+        journal_article_node = xml.find('.//journal_article')
+
+        for related_article in related_articles:
+            relation_data = self._resolve_relation(
+                related_article, current_document_type)
+            identifier = related_article.get('id')
+            if not relation_data or not identifier:
+                continue
+
+            program_node = self._get_or_create_program(journal_article_node)
+            program_node.append(self._create_related_item(
+                relation_element=relation_data[0],
+                relationship_type=relation_data[1],
+                identifier=identifier,
+                identifier_type=related_article.get('ext_link_type') or 'doi',
+            ))
+
+        return data
+
+
+class XMLCrossmarkUpdatesPipe(plumber.Pipe):
+    AI_NAMESPACE = 'http://www.crossref.org/AccessIndicators.xsd'
+    FR_NAMESPACE = 'http://www.crossref.org/fundref.xsd'
+    CT_NAMESPACE = 'http://www.crossref.org/clinicaltrials.xsd'
+
+    UPDATE_TYPES = {
+        'corrected-article': 'correction',
+        'retracted-article': 'retraction',
+        'partial-retraction': 'partial_retraction',
+        'addended-article': 'addendum',
+        'addendum': 'addendum',
+        'expression-of-concern': 'expression_of_concern',
+    }
+    CORRECTION_TARGET_TYPES = {'article', 'review-article'}
+    PROGRAM_ORDER = {
+        FR_NAMESPACE: 0,
+        AI_NAMESPACE: 1,
+        CT_NAMESPACE: 2,
+    }
+
+    @classmethod
+    def _resolve_update_type(cls, related_article, current_document_type):
+        related_article_type = related_article.get('related_article_type')
+        update_type = cls.UPDATE_TYPES.get(related_article_type)
+        if update_type:
+            return update_type
+
+        if (
+                current_document_type == 'correction'
+                and related_article_type in cls.CORRECTION_TARGET_TYPES):
+            return 'correction'
+
+        return None
+
+    @staticmethod
+    def _get_related_article(identifier, collection):
+        client = None
+        try:
+            client = make_client(
+                articlemeta_thrift.ArticleMeta,
+                ARTICLEMETA_THRIFT_HOST,
+                ARTICLEMETA_THRIFT_PORT,
+                timeout=ARTICLEMETA_THRIFT_TIMEOUT,
+            )
+            result = client.get_article(
+                identifier,
+                collection or '',
+                False,
+                '',
+                False,
+            )
+            data = json.loads(result)
+            if data.get('article'):
+                return Article(data)
+        except (OSError, ValueError, thriftpy2.thrift.TException):
+            return None
+        finally:
+            if client is not None:
+                client.close()
+        return None
+
+    def _collect_updates(self, raw):
+        related_articles = getattr(raw, 'related_documents', None) or []
+        current_document_type = getattr(raw, 'document_type', None)
+        collection = getattr(raw, 'collection_acronym', None)
+        updates = []
+
+        for related_article in related_articles:
+            update_type = self._resolve_update_type(
+                related_article, current_document_type
+            )
+            identifier_type = str(related_article.get('ext_link_type')).lower()
+            identifier = related_article.get('id')
+            if not update_type or identifier_type != 'doi' or not identifier:
+                continue
+
+            article = self._get_related_article(identifier, collection)
+            update_date = self._complete_update_date(
+                article.publication_date if article else None
+            )
+            if update_date:
+                updates.append((update_type, update_date, identifier))
+
+        return updates
+
+    @staticmethod
+    def _complete_update_date(update_date):
+        """
+        Completa a data de atualização fornecida em formato AAAA, AAAA-MM ou AAAA-MM-DD.
+        Retorna uma string no formato AAAA-01-01 se apenas o ano for fornecido,
+        AAAA-MM-01 se ano e mês forem fornecidos, ou retorna o valor original se já estiver completo.
+        Se nenhum valor for fornecido, retorna None.
+        """
+        if not update_date:
+            return None
+
+        parts = str(update_date).split('-')
+        if len(parts) == 1:
+            return '{}-01-01'.format(parts[0])
+        if len(parts) == 2:
+            return '{}-01'.format(update_date)
+        return update_date
+
+    @staticmethod
+    def _get_or_create_custom_metadata(crossmark):
+        custom_metadata = crossmark.find('custom_metadata')
+        if custom_metadata is None:
+            custom_metadata = ET.Element('custom_metadata')
+            crossmark.append(custom_metadata)
+        return custom_metadata
+
+    @classmethod
+    def append_custom_metadata_program(cls, crossmark, program):
+        custom_metadata = cls._get_or_create_custom_metadata(crossmark)
+        namespace = ET.QName(program).namespace
+        program_order = cls.PROGRAM_ORDER[namespace]
+
+        for index, child in enumerate(custom_metadata):
+            child_namespace = ET.QName(child).namespace
+            child_order = cls.PROGRAM_ORDER.get(child_namespace, -1)
+            if child_order > program_order:
+                custom_metadata.insert(index, program)
+                break
+        else:
+            custom_metadata.append(program)
+
+    @classmethod
+    def _move_custom_metadata_programs(cls, journal_article, crossmark):
+        """Move os programas de metadados não bibliográficos para o Crossmark.
+
+        O schema exige que ``fr:program`` (FundRef), ``ai:program``
+        (Access Indicators) e ``ct:program`` (Clinical Trials) fiquem dentro
+        de ``crossmark/custom_metadata``, nessa ordem. Os pipes anteriores
+        acrescentam esses programas como filhos de ``journal_article``.
+        Esta função os retira de lá e os reinsere em ``custom_metadata``,
+        preservando a ordem do schema.
+        """
+        for program in list(journal_article):
+            namespace = ET.QName(program).namespace
+            if namespace in cls.PROGRAM_ORDER:
+                journal_article.remove(program)
+                cls.append_custom_metadata_program(crossmark, program)
+
+    @staticmethod
+    def _create_crossmark(policy, domain, updates):
+        crossmark = ET.Element('crossmark')
+
+        crossmark_policy = ET.Element('crossmark_policy')
+        crossmark_policy.text = policy
+        crossmark.append(crossmark_policy)
+
+        if domain:
+            crossmark_domains = ET.Element('crossmark_domains')
+            crossmark_domain = ET.Element('crossmark_domain')
+            domain_element = ET.Element('domain')
+            domain_element.text = domain
+            crossmark_domain.append(domain_element)
+            crossmark_domains.append(crossmark_domain)
+            crossmark.append(crossmark_domains)
+
+        if updates:
+            updates_element = ET.Element('updates')
+            for update_type, update_date, identifier in updates:
+                update = ET.Element('update')
+                update.set('type', update_type)
+                update.set('date', update_date)
+                update.text = identifier
+                updates_element.append(update)
+            crossmark.append(updates_element)
+
+        return crossmark
+
+    @staticmethod
+    def _journal_issns(raw):
+        journal = getattr(raw, 'journal', None)
+        if not journal:
+            return []
+
+        issns = []
+        for name in ('electronic_issn', 'print_issn', 'scielo_issn'):
+            try:
+                value = getattr(journal, name)
+            except Exception:
+                continue
+            if value and value not in issns:
+                issns.append(value)
+        return issns
+
+    @classmethod
+    def _databroker(cls):
+        if getattr(cls, '_cached_databroker', None) is None:
+            db_dsn = os.environ.get('MONGODB_HOST', '127.0.0.1:27017')
+            cls._cached_databroker = DataBroker(get_dbconn(db_dsn))
+        return cls._cached_databroker
+
+    def _get_policy_doi(self, raw):
+        issns = self._journal_issns(raw)
+        return self._databroker().get_crossmark_policy_doi(issns)
+
+    def transform(self, data):
+        raw, xml = data
+
+        journal_article = xml.find('.//journal_article')
+        if journal_article is None:
+            return data
+
+        policy = self._get_policy_doi(raw)
+        if not policy:
+            return data
+
+
+        domain = getattr(raw, 'scielo_domain', None)
+        updates = self._collect_updates(raw)
+
+        crossmark = self._create_crossmark(policy, domain, updates)
+        self._move_custom_metadata_programs(journal_article, crossmark)
+
+        publisher_item = journal_article.find('publisher_item')
+        if publisher_item is not None:
+            publisher_item.addnext(crossmark)
+        else:
+            journal_article.append(crossmark)
+
+        return data
+
 
 class XMLFundingDataPipe(plumber.Pipe):
     def precond(data):
@@ -1213,7 +1697,7 @@ class XMLFundingDataPipe(plumber.Pipe):
         element = ET.Element("{http://www.crossref.org/fundref.xsd}assertion")
         element.set("name", name)
         element.text = text
-        
+
         return element
 
     @staticmethod
@@ -1247,12 +1731,12 @@ class XMLFundingDataPipe(plumber.Pipe):
     @plumber.precondition(precond)
     def transform(self, data):
         raw, xml = data
-        
+
         program = ET.Element(
             "{http://www.crossref.org/fundref.xsd}program"
         )
         program.set("name", "fundref")
-        
+
         self.append_funding_data(
             program=program,
             sponsors=raw.project_sponsor,
@@ -1260,10 +1744,11 @@ class XMLFundingDataPipe(plumber.Pipe):
         )
 
         publisher_item = xml.xpath(".//journal_article/publisher_item")[-1]
-        crossmark = publisher_item.find("../crossmark")
+        crossmark = publisher_item.getparent().find("crossmark")
 
         if crossmark is not None:
-            crossmark.append(program)
+            XMLCrossmarkUpdatesPipe.append_custom_metadata_program(
+                crossmark, program)
         else:
             publisher_item.addnext(program)
 

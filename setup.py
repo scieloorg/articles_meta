@@ -24,9 +24,16 @@ requires = [
     'thriftpywrap==1.0.0',
     'xylose>=1.35.13',
     'crossrefapi>=1.3',
+    'langdetect',
     ]
 
-test_requires = ['mocker', 'nose>=1.0', 'coverage', 'mongomock']
+test_requires = [
+    'mocker',
+    'nose>=1.0',
+    'coverage',
+    'mongomock',
+    'xmlschema',
+]
 
 setup(
     name="articlemeta",
@@ -52,7 +59,7 @@ setup(
     python_requires=">=3.11",
     dependency_links=[
         "git+https://github.com/scieloorg/thriftpy2-wrap@01.0.0#egg=thriftpywrap",
-        "git+https://github.com/scieloorg/xylose.git@1.35.13#egg=xylose",
+        "git+https://github.com/scieloorg/xylose.git@1.35.15#egg=xylose",
     ],
     include_package_data=True,
     zip_safe=False,

@@ -209,11 +209,13 @@ class Export(object):
             export_crossref.XMLPIDPipe(),
             export_crossref.XMLElocationPipe(),
             export_crossref.XMLPermissionsPipe(),
+            export_crossref.XMLCrossmarkUpdatesPipe(),
             export_crossref.XMLProgramRelatedItemPipe(),
             export_crossref.XMLDOIDataPipe(),
             export_crossref.XMLDOIPipe(),
             export_crossref.XMLResourcePipe(),
             export_crossref.XMLCollectionPipe(),
+            export_crossref.XMLTextMiningPipe(),
             export_crossref.XMLArticleCitationsPipe(),
             export_crossref.XMLFundingDataPipe(),
             export_crossref.XMLClosePipe()
